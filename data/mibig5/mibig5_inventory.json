@@ -1,0 +1,32 @@
+{
+  "archive": "data/mibig5/mibig_json_5.0.tar.gz",
+  "total_json_entries": 3234,
+  "sample_top_keys": [
+    "accession",
+    "biosynthesis",
+    "changelog",
+    "completeness",
+    "compounds",
+    "genes",
+    "legacy_references",
+    "loci",
+    "quality",
+    "status",
+    "taxonomy",
+    "version"
+  ],
+  "kingdom_counts_from_json": {
+    "unspecified_no_lineage": 3234
+  },
+  "n_plant_entries_via_lineage": 0,
+  "plant_biosyn_classes": {},
+  "plant_top_species": {},
+  "plant_tsv": null,
+  "note": "If JSON omits taxonomy lineage, cross-match ncbi_tax_id via NCBI taxonomy or inspect sample JSON schema.",
+  "archive_bytes": 1136536,
+  "archive_md5": "b1d3ba306581f2526f3374862d3d18f0",
+  "archive_md5_matches_zenodo": true,
+  "archive_sha256": "8f68b0b179e7b1d0ac76059a828b69e155e113fdf9bf145a4a25ba1297ba70a7",
+  "source_url": "https://zenodo.org/api/records/25530225/files/mibig_json_5.0.tar.gz/content",
+  "zenodo_doi": "10.5281/zenodo.25530225"
+}
