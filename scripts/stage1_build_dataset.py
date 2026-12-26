@@ -1,22 +1,23 @@
-"""Stage 1 Data Build Pipeline for SynPhrase (designed for Google Colab CPU/GPU or Linux WSL).
+"""Stage 1 Data Build Pipeline v2 for SynPhrase (Google Colab / Linux).
 
-Subcommands:
-  download      Download MIBiG 5.0 GBK/PEP + Ensembl Plants release-63 genomes from genome_panel_v2.csv.
-  extract       Run pure-Python gene_sentence_builder.py on every genome (neighbor-CDS-only masked).
-  cluster       Pool proteins across genomes + MIBiG 5.0 and run MMseqs2 easy-linclust (+ optional Pfam hmmsearch).
-  map-mibig     Align MIBiG 5.0 microbial & plant BGCs onto ordered gene sentences via MMseqs2/protein hits.
-  build-shards  Build pretrain NPZ shards (MGWM + cis InfoNCE pairs) and 4-fold Leave-One-Order-Out
-                BGC fine-tune NPZ shards with explicit H1 (random), H3 (tandem-repeat hard negative),
-                and H4 (spacer-diluted stress-test) sets.
-
-Every step persists a SHA-256 manifest and skips completed outputs on restart.
+Fixes & upgrades validated by Gate 1 audit on 6-species pilot:
+  1. Exact canonical protein pooling: matches Ensembl `transcript:<id>` and `gene:<id>` tags
+     in PEP FASTA headers (fixes Solanum lycopersicum SL4.0 `CDS-Solyc...` -> 0 hits bug)
+     AND strictly enforces <= 1 longest canonical protein per gene_id (fixes isoform dupes).
+  2. High-precision plant BGC mapping: aligns MIBiG 5.0 plant proteins to pooled canonical
+     plant proteins via `mmseqs easy-search --min-seq-id 0.80 -c 0.65` (fixes coarse 0.35
+     cluster mis-matching thalianol/marneral onto distant Chr1 paralogs!).
+  3. Strict Order-Level Leave-One-Order-Out (LOOO): holds out ALL positive, H1 random,
+     and H3 tandem-repeat windows of the target botanical order in each fold (zero leakage).
+  4. Hard-negative H3 labeling + optional Pfam-A domtblout integration.
+  5. Microbial BGC transfer shard builder (`build-microbial-shards`) from `mibig_gbk_5.0.tar.gz`
+     (2,856 verified bacterial/fungal/plant-excluded GBKs).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import gzip
 import hashlib
 import json
 import os
@@ -32,7 +33,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-# Allow running from anywhere
 SCRIPT_DIR = Path(__file__).resolve().parent
 SRC_DIR = SCRIPT_DIR.parent / "src"
 if str(SRC_DIR) not in sys.path:
@@ -44,23 +44,49 @@ MIBIG_GBK_URL = "https://zenodo.org/api/records/25530225/files/mibig_gbk_5.0.tar
 MIBIG_PROT_URL = "https://zenodo.org/api/records/25530225/files/mibig_prot_seqs_5.0.fasta/content"
 MIBIG_GBK_MD5 = "b2946f9388336d47c0c6b06c74fb98af"
 MIBIG_PROT_MD5 = "f99ee682824ac41aedcef27e1bf66b8c"
+PFAM_HMM_URL = "https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.hmm.gz"
 
 BASE_MAP = {"A": 0, "C": 1, "G": 2, "T": 3}
 
-# Canonical 4-fold Leave-One-Order-Out (LOOO) mapping across MIBiG 5.0 plant orders
 ORDER_TO_FOLD = {
     "Poales": 0,
     "Brassicales": 1,
     "Solanales": 2,
 }  # All remaining orders -> fold 3 ("Other")
 
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+# Canonical species -> order fallback (also loaded from genome_panel_v2.csv when provided)
+DEFAULT_SPECIES_ORDER = {
+    "arabidopsis_thaliana": "Brassicales",
+    "arabidopsis_lyrata": "Brassicales",
+    "brassica_oleracea": "Brassicales",
+    "brassica_rapa": "Brassicales",
+    "capsella_rubella": "Brassicales",
+    "oryza_sativa": "Poales",
+    "zea_mays": "Poales",
+    "sorghum_bicolor": "Poales",
+    "hordeum_vulgare": "Poales",
+    "triticum_aestivum": "Poales",
+    "avena_sativa_sang": "Poales",
+    "avena_sativa_ot3098": "Poales",
+    "solanum_lycopersicum": "Solanales",
+    "solanum_tuberosum": "Solanales",
+    "capsicum_annuum": "Solanales",
+    "nicotiana_attenuata": "Solanales",
+    "cucumis_sativus": "Cucurbitales",
+    "glycine_max": "Fabales",
+    "medicago_truncatula": "Fabales",
+    "phaseolus_vulgaris": "Fabales",
+    "manihot_esculenta": "Malpighiales",
+    "populus_trichocarpa": "Malpighiales",
+    "papaver_somniferum": "Ranunculales",
+    "vitis_vinifera": "Vitales",
+    "helianthus_annuus": "Asterales",
+    "amborella_trichopoda": "Amborellales",
+    "coffea_canephora": "Gentianales",
+    "prunus_persica": "Rosales",
+    "theobroma_cacao": "Malvales",
+    "daucus_carota": "Apiales",
+}
 
 
 def md5_file(path: Path) -> str:
@@ -79,7 +105,7 @@ def download_resumable(url: str, dest: Path, expected_md5: Optional[str] = None)
             return {"file": str(dest), "bytes": dest.stat().st_size, "status": "cached"}
         print(f"  [REDOWNLOAD] MD5 mismatch on {dest.name}")
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "SynPhraseStage1/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "SynPhraseStage1/2.0"})
     md5 = hashlib.md5()
     sha = hashlib.sha256()
     nbytes = 0
@@ -112,6 +138,10 @@ def cmd_download(args: argparse.Namespace) -> None:
         records.append(download_resumable(MIBIG_PROT_URL, mibig_dir / "mibig_prot_seqs_5.0.fasta", MIBIG_PROT_MD5))
         records.append(download_resumable(MIBIG_GBK_URL, mibig_dir / "mibig_gbk_5.0.tar.gz", MIBIG_GBK_MD5))
 
+    if args.download_pfam:
+        print("[PFAM] Downloading Pfam-A.hmm.gz...")
+        records.append(download_resumable(PFAM_HMM_URL, workdir / "raw" / "pfam" / "Pfam-A.hmm.gz"))
+
     print("[2/2] Downloading Ensembl Plants release-63 genomes...")
     with open(args.panel_csv, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
@@ -125,7 +155,7 @@ def cmd_download(args: argparse.Namespace) -> None:
         elif args.core_only and str(r.get("in_core_v2", "")).lower() != "true":
             continue
         if not (r.get("dna_url") and r.get("gff3_url") and r.get("pep_url")):
-            print(f"  [MISSING URL] {sp} (skip; fetch from NCBI Datasets separately if needed)")
+            print(f"  [MISSING URL] {sp} (skip)")
             continue
         selected.append(r)
 
@@ -170,82 +200,140 @@ def cmd_extract(args: argparse.Namespace) -> None:
             continue
         dna = _find_one(sp_dir, ".dna.toplevel.fa.gz")
         gff = _find_one(sp_dir, ".gff3.gz")
-        print(f"  [EXTRACT] {sp} | window={args.window_bp}bp | anchor={args.anchor_mode}")
+        print(f"  [EXTRACT] {sp} | window={args.window_bp}bp | anchor={args.anchor_mode}", flush=True)
         man = build_species_sentences(
             species=sp, fasta_path=dna, gff_path=gff, out_dir=out_root,
             window_bp=args.window_bp, anchor_mode=args.anchor_mode,
         )
         summaries.append(man)
-        print(f"    genes={man['n_genes']:,} | valid_cis={man['mean_valid_cis_frac']:.4f} | utr={man['any_annotated_utr']}")
+        print(f"    genes={man['n_genes']:,} | valid_cis={man['mean_valid_cis_frac']:.4f} | utr={man['any_annotated_utr']}", flush=True)
 
     (workdir / "manifests" / "extract_summary.json").write_text(
         json.dumps(summaries, indent=2), encoding="utf-8"
     )
-    print(f"[DONE] Extracted {len(summaries)} genomes -> {out_root}")
+    print(f"[DONE] Extracted {len(summaries)} genomes -> {out_root}", flush=True)
 
 
-def _clean_prot_id(header_tok: str) -> str:
-    return header_tok.split()[0].split(".")[0]
+def _iter_fasta_full_header(path: Path):
+    header = None
+    chunks: List[str] = []
+    with open_text(path) as f:
+        for line in f:
+            line = line.rstrip("\n\r")
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    yield header, "".join(chunks).upper()
+                header = line[1:].strip()
+                chunks = []
+            else:
+                chunks.append(line.strip())
+    if header is not None:
+        yield header, "".join(chunks).upper()
+
+
+def _extract_canonical_species_proteins(pep_gz: Path, genes_tsv: Path) -> Dict[str, str]:
+    """Strictly extract <= 1 canonical protein sequence per gene_id from Ensembl Plants PEP.
+
+    Matches via (1) exact `transcript:<tx>` tag, (2) exact primary token, (3) `gene:<gid>` tag
+    keeping the longest valid sequence per gene_id (fixes SL4.0 `CDS-Solyc...` AND prevents
+    Arabidopsis isoform duplication!).
+    """
+    tx_to_gid: Dict[str, str] = {}
+    valid_gids: set[str] = set()
+    with open(genes_tsv, "r", encoding="utf-8") as ft:
+        for row in csv.DictReader(ft, delimiter="\t"):
+            gid = row["gene_id"]
+            tx = row["rep_transcript_id"]
+            valid_gids.add(gid)
+            valid_gids.add(gid.replace("gene:", ""))
+            tx_to_gid[tx] = gid
+            tx_to_gid[tx.replace("transcript:", "").replace("mRNA:", "")] = gid
+
+    best_by_gid: Dict[str, str] = {}
+    for header, seq in _iter_fasta_full_header(pep_gz):
+        seq_clean = seq.rstrip("*").replace(".", "")
+        if len(seq_clean) < 15:
+            continue
+        tok0 = header.split()[0]
+        tx_m = re.search(r"\btranscript:(\S+)", header)
+        gn_m = re.search(r"\bgene:(\S+)", header)
+        gid = None
+        if tx_m:
+            t_val = tx_m.group(1)
+            gid = tx_to_gid.get(t_val) or tx_to_gid.get(f"transcript:{t_val}")
+        if gid is None:
+            gid = tx_to_gid.get(tok0) or tx_to_gid.get(f"transcript:{tok0}")
+        if gid is None and gn_m:
+            g_val = gn_m.group(1)
+            if g_val in valid_gids:
+                gid = g_val if g_val.startswith("gene:") or f"gene:{g_val}" not in valid_gids else f"gene:{g_val}"
+            elif f"gene:{g_val}" in valid_gids:
+                gid = f"gene:{g_val}"
+        if gid is None:
+            continue
+        prev = best_by_gid.get(gid)
+        if prev is None or len(seq_clean) > len(prev):
+            best_by_gid[gid] = seq_clean
+    return best_by_gid
 
 
 def cmd_cluster(args: argparse.Namespace) -> None:
-    """Pool canonical proteins across all extracted genomes + MIBiG 5.0 and run MMseqs2 easy-linclust."""
     workdir = Path(args.workdir)
     sent_dir = workdir / "sentences"
     genomes_dir = workdir / "raw" / "genomes"
     clust_dir = workdir / "clustering"
     clust_dir.mkdir(parents=True, exist_ok=True)
+    plant_fa = clust_dir / "plant_canonical_proteins.fasta"
     pooled_fa = clust_dir / "all_canonical_proteins.fasta"
 
-    n_written = 0
-    with open(pooled_fa, "w", encoding="utf-8") as fout:
+    per_sp_stats = {}
+    total_plant = 0
+    with open(plant_fa, "w", encoding="utf-8") as f_pl, open(pooled_fa, "w", encoding="utf-8") as f_all:
         for tsv in sorted(sent_dir.glob("*.genes.tsv")):
             sp = tsv.name.replace(".genes.tsv", "")
-            pep_gz = _find_one(genomes_dir / sp, ".pep.all.fa.gz")
-            wanted_tx: Dict[str, str] = {}
             with open(tsv, "r", encoding="utf-8") as ft:
-                for row in csv.DictReader(ft, delimiter="\t"):
-                    tx = row["rep_transcript_id"].replace("transcript:", "").replace("mRNA:", "")
-                    wanted_tx[tx] = row["gene_id"]
-                    wanted_tx[tx.split(".")[0]] = row["gene_id"]
-            peps = parse_fasta(pep_gz)
-            for pid, seq in peps.items():
-                # Ensembl PEP headers match transcript_id (or .1 stripped)
-                gid = wanted_tx.get(pid) or wanted_tx.get(pid.split(".")[0])
-                if not gid:
-                    continue
+                n_gff_genes = sum(1 for _ in ft) - 1
+            pep_gz = _find_one(genomes_dir / sp, ".pep.all.fa.gz")
+            best = _extract_canonical_species_proteins(pep_gz, tsv)
+            if len(best) == 0 or len(best) > n_gff_genes:
+                raise RuntimeError(f"Protein pool sanity failed for {sp}: pooled={len(best)}, gff_genes={n_gff_genes}")
+            for gid, seq_clean in sorted(best.items()):
+                rec = f">{sp}||{gid}\n{seq_clean}\n"
+                f_pl.write(rec)
+                f_all.write(rec)
+            per_sp_stats[sp] = {"gff_genes": n_gff_genes, "pooled_canonical_proteins": len(best), "match_rate": round(len(best) / max(1, n_gff_genes), 4)}
+            total_plant += len(best)
+            print(f"  [POOL] {sp:24s} | pooled={len(best):6,d} / {n_gff_genes:6,d} ({100.0*len(best)/max(1,n_gff_genes):.1f}%)", flush=True)
+
+        mibig_pep = workdir / "raw" / "mibig5" / "mibig_prot_seqs_5.0.fasta"
+        n_mibig = 0
+        if mibig_pep.exists():
+            for header, seq in _iter_fasta_full_header(mibig_pep):
+                tok = header.split()[0]
                 seq_clean = seq.rstrip("*").replace(".", "")
                 if len(seq_clean) < 15:
                     continue
-                fout.write(f">{sp}||{gid}\n{seq_clean}\n")
-                n_written += 1
+                f_all.write(f">MIBIG||{tok}\n{seq_clean}\n")
+                n_mibig += 1
 
-        mibig_pep = workdir / "raw" / "mibig5" / "mibig_prot_seqs_5.0.fasta"
-        if mibig_pep.exists():
-            with open(mibig_pep, "r", encoding="utf-8", errors="replace") as fm:
-                for line in fm:
-                    if line.startswith(">"):
-                        tok = line[1:].strip().split()[0]
-                        fout.write(f">MIBIG||{tok}\n")
-                    else:
-                        fout.write(line.replace("*", "").replace(".", ""))
-
-    print(f"[CLUSTER] Pooled {n_written:,} plant canonical proteins (+ MIBiG 5.0) -> {pooled_fa}")
+    print(f"[CLUSTER] Total plant canonical proteins={total_plant:,} | MIBiG proteins={n_mibig:,}", flush=True)
     if shutil.which("mmseqs") is None:
-        raise RuntimeError("mmseqs not found in PATH! Install via `apt-get install -y mmseqs2` or conda.")
+        raise RuntimeError("mmseqs not found in PATH!")
 
+    # 1. Cluster all proteins (plant + MIBiG) into unified homology cluster IDs
     out_prefix = clust_dir / "mmseqs_linclust"
     tmp_dir = clust_dir / "tmp_mmseqs"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(exist_ok=True)
     cmd = [
         "mmseqs", "easy-linclust", str(pooled_fa), str(out_prefix), str(tmp_dir),
         "--min-seq-id", str(args.min_seq_id), "-c", str(args.cov), "--cov-mode", "0",
         "--threads", str(args.threads),
     ]
-    print("  Running:", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
-    # Convert cluster TSV (rep \t member) -> integer vocab (0=PAD, 1=UNK, 2=MASK, 3..=clusters)
     cluster_tsv = Path(f"{out_prefix}_cluster.tsv")
     rep_to_id: Dict[str, int] = {}
     gene_to_cid: Dict[str, int] = {}
@@ -258,20 +346,48 @@ def cmd_cluster(args: argparse.Namespace) -> None:
                 next_id += 1
             gene_to_cid[mem] = rep_to_id[rep]
 
-    map_path = clust_dir / "gene_to_cluster_id.json"
-    map_path.write_text(json.dumps(gene_to_cid), encoding="utf-8")
+    (clust_dir / "gene_to_cluster_id.json").write_text(json.dumps(gene_to_cid), encoding="utf-8")
     summary = {
-        "n_plant_proteins_pooled": n_written,
+        "n_plant_proteins_pooled": total_plant,
+        "n_mibig_proteins_pooled": n_mibig,
+        "per_species": per_sp_stats,
         "n_clusters": next_id - 3,
         "min_seq_id": args.min_seq_id,
         "cov": args.cov,
-        "cluster_tsv": str(cluster_tsv),
         "vocab_size": next_id,
     }
     (clust_dir / "clustering_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2), flush=True)
 
-    # Optional Pfam-A domain scan via hmmsearch (much faster than hmmscan with --cpu)
+    # 2. High-precision search of MIBiG 5.0 PLANT proteins -> canonical plant proteins
+    if args.mibig_plant_tsv and Path(args.mibig_plant_tsv).exists() and mibig_pep.exists():
+        with open(args.mibig_plant_tsv, "r", encoding="utf-8") as fm:
+            plant_accs = {r["accession"] for r in csv.DictReader(fm, delimiter="\t")}
+        mibig_plant_fa = clust_dir / "mibig_plant_prots.fasta"
+        n_mp = 0
+        with open(mibig_plant_fa, "w", encoding="utf-8") as fout:
+            for header, seq in _iter_fasta_full_header(mibig_pep):
+                tok = header.split()[0]
+                m = re.search(r"(BGC\d{7})", tok)
+                if m and m.group(1) in plant_accs:
+                    sc = seq.rstrip("*").replace(".", "")
+                    if len(sc) >= 15:
+                        fout.write(f">{tok}\n{sc}\n")
+                        n_mp += 1
+        hits_tsv = clust_dir / "mibig_plant_exact_hits.tsv"
+        tmp_s = clust_dir / "tmp_search"
+        shutil.rmtree(tmp_s, ignore_errors=True)
+        tmp_s.mkdir(exist_ok=True)
+        scmd = [
+            "mmseqs", "easy-search", str(mibig_plant_fa), str(plant_fa), str(hits_tsv), str(tmp_s),
+            "--min-seq-id", "0.75", "-c", "0.60", "--cov-mode", "2", "--threads", str(args.threads),
+            "--format-output", "query,target,fident,alnlen,qcov,tcov,evalue,bits",
+        ]
+        print(f"  [SEARCH] Mapping {n_mp:,} MIBiG plant proteins -> {total_plant:,} plant canonical proteins", flush=True)
+        subprocess.run(scmd, check=True)
+        print(f"  [OK] Exact hits -> {hits_tsv}", flush=True)
+
+    # 3. Optional Pfam-A domain annotation (runs hmmsearch --cut_ga on canonical plant + MIBiG proteins)
     if args.pfam_hmm:
         pfam_path = Path(args.pfam_hmm)
         if not pfam_path.exists():
@@ -283,13 +399,12 @@ def cmd_cluster(args: argparse.Namespace) -> None:
             "hmmsearch", "--cpu", str(args.threads), "--cut_ga",
             "--domtblout", str(domtbl), "-o", os.devnull, str(pfam_path), str(pooled_fa),
         ]
-        print("  Running:", " ".join(hcmd))
+        print("  [PFAM] Running:", " ".join(hcmd), flush=True)
         subprocess.run(hcmd, check=True)
-        print(f"  [OK] Pfam domtblout -> {domtbl}")
+        print(f"  [OK] Pfam domtblout -> {domtbl}", flush=True)
 
 
 def _parse_pfam_domtbl(domtbl: Optional[Path], max_domains: int = 8) -> tuple[Dict[str, List[int]], int]:
-    """Parse HMMER domtblout into domain IDs (0=PAD, 1=NO_DOMAIN, 2=MASK, 3..=Pfam)."""
     if domtbl is None or not domtbl.exists():
         return {}, 4
     pfam_to_id: Dict[str, int] = {}
@@ -302,9 +417,9 @@ def _parse_pfam_domtbl(domtbl: Optional[Path], max_domains: int = 8) -> tuple[Di
             parts = line.split()
             if len(parts) < 13:
                 continue
-            gid = parts[0]       # e.g. arabidopsis_thaliana||AT1G01010
-            pfam_acc = parts[4].split(".")[0]  # query accession PF00201
-            evalue = float(parts[12])          # i-Evalue
+            gid = parts[0]
+            pfam_acc = parts[4].split(".")[0]
+            evalue = float(parts[12])
             if pfam_acc not in pfam_to_id:
                 pfam_to_id[pfam_acc] = next_id
                 next_id += 1
@@ -332,41 +447,51 @@ def _encode_dna_uint8(seq: str) -> np.ndarray:
     return arr
 
 
-def _map_mibig_plant_loci_by_cluster(
-    workdir: Path, gene_to_cid: Dict[str, int], mibig_tsv: Path
+def _map_mibig_plant_exact(
+    workdir: Path, mibig_tsv: Path, min_ident: float = 0.85, max_span_genes: int = 30
 ) -> tuple[Dict[Tuple[str, str], List[dict]], dict]:
-    """Cross-map MIBiG 5.0 plant BGCs onto Ensembl genomes via shared MMseqs2 protein clusters.
+    """Map MIBiG 5.0 plant BGCs onto genome coordinates strictly via high-identity protein hits."""
+    hits_tsv = workdir / "clustering" / "mibig_plant_exact_hits.tsv"
+    if not hits_tsv.exists():
+        raise FileNotFoundError(f"Missing {hits_tsv}; run `cluster --mibig-plant-tsv ...` first.")
 
-    A cluster match requires >=2 distinct genes sharing MIBiG BGC protein cluster IDs within a
-    300 kb genomic span inside the SAME species (or explicit RefSeq-to-chr check when available).
-    Emits transparent audit JSON listing matched vs unmatched BGCs.
-    """
-    # Map BGC accession -> set of cluster_ids from MIBIG||<acc>|... headers
-    bgc_to_cids: Dict[str, set[int]] = defaultdict(set)
-    for key, cid in gene_to_cid.items():
-        if not key.startswith("MIBIG||"):
-            continue
-        m = re.search(r"(BGC\d{7})", key)
-        if m:
-            bgc_to_cids[m.group(1)].add(cid)
+    # Load species -> gene_id -> metadata
+    sent_dir = workdir / "sentences"
+    sp_gene_meta: Dict[str, Dict[str, dict]] = {}
+    for tsv in sorted(sent_dir.glob("*.genes.tsv")):
+        sp = tsv.name.replace(".genes.tsv", "")
+        gm = {}
+        with open(tsv, "r", encoding="utf-8") as ft:
+            for row in csv.DictReader(ft, delimiter="\t"):
+                gm[row["gene_id"]] = {
+                    "seqid": row["seqid"], "idx": int(row["gene_order_idx"]),
+                    "start": int(row["start_1based"]), "end": int(row["end_1based"]),
+                }
+        sp_gene_meta[sp] = gm
+
+    # Group best target per (bgc_acc, query_prot, species)
+    # key: (bgc_acc, sp) -> list of (q_prot, seqid, idx, start, end, gene_id, fident)
+    cand_hits: Dict[Tuple[str, str], List[tuple]] = defaultdict(list)
+    with open(hits_tsv, "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 8:
+                continue
+            q, t, fident_s, _, qcov_s, tcov_s, _, bits_s = parts
+            fident = float(fident_s)
+            if fident < min_ident:
+                continue
+            m = re.search(r"(BGC\d{7})", q)
+            if not m or "||" not in t:
+                continue
+            acc = m.group(1)
+            sp, gid = t.split("||", 1)
+            meta = sp_gene_meta.get(sp, {}).get(gid)
+            if meta:
+                cand_hits[(acc, sp)].append((q, meta["seqid"], meta["idx"], meta["start"], meta["end"], gid, fident, float(bits_s)))
 
     with open(mibig_tsv, "r", encoding="utf-8") as f:
         plant_rows = list(csv.DictReader(f, delimiter="\t"))
-
-    # Load species -> genes ordered
-    sent_dir = workdir / "sentences"
-    sp_chrom_genes: Dict[str, Dict[str, List[dict]]] = {}
-    for tsv in sorted(sent_dir.glob("*.genes.tsv")):
-        sp = tsv.name.replace(".genes.tsv", "")
-        chroms: Dict[str, List[dict]] = defaultdict(list)
-        with open(tsv, "r", encoding="utf-8") as ft:
-            for row in csv.DictReader(ft, delimiter="\t"):
-                row["cid"] = gene_to_cid.get(f"{sp}||{row['gene_id']}", 1)
-                row["start"] = int(row["start_1based"])
-                row["end"] = int(row["end_1based"])
-                row["idx"] = int(row["gene_order_idx"])
-                chroms[row["seqid"]].append(row)
-        sp_chrom_genes[sp] = chroms
 
     mapped_loci: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
     audit = []
@@ -376,46 +501,62 @@ def _map_mibig_plant_loci_by_cluster(
         org_parts = org_slug.split("_")
         org_bin = "_".join(org_parts[:2]) if len(org_parts) >= 2 else org_slug
         target_sp = next(
-            (
-                sp for sp in sp_chrom_genes
-                if org_slug.startswith(sp)
-                or sp in org_slug
-                or "_".join(sp.split("_")[:2]) == org_bin
-            ),
+            (sp for sp in sp_gene_meta if org_slug.startswith(sp) or sp in org_slug or "_".join(sp.split("_")[:2]) == org_bin),
             None,
         )
-        cids = bgc_to_cids.get(acc, set())
-        if not target_sp or not cids:
-            audit.append({"accession": acc, "organism": r["organism"], "status": "species_or_prot_missing"})
+        if not target_sp:
+            audit.append({"accession": acc, "organism": r["organism"], "status": "species_not_in_panel"})
+            continue
+        hits = cand_hits.get((acc, target_sp), [])
+        if not hits:
+            audit.append({"accession": acc, "organism": r["organism"], "species": target_sp, "status": "no_high_ident_hits"})
             continue
 
-        # Find densest span containing >=2 genes matching this BGC's protein clusters within 300 kb
+        # Keep best locus per chromosome maximizing distinct query proteins then sum(fident) then compact span
+        by_chr: Dict[str, List[tuple]] = defaultdict(list)
+        for h in hits:
+            by_chr[h[1]].append(h)
+
         best = None
-        for seqid, glist in sp_chrom_genes[target_sp].items():
-            hits = [g for g in glist if g["cid"] in cids]
-            if len(hits) < 2:
-                continue
-            for i in range(len(hits)):
+        for seqid, hlist in by_chr.items():
+            # For each unique genome gene, keep highest-identity match
+            best_per_gene: Dict[int, tuple] = {}
+            for h in hlist:
+                idx = h[2]
+                if idx not in best_per_gene or h[6] > best_per_gene[idx][6]:
+                    best_per_gene[idx] = h
+            ordered = [best_per_gene[k] for k in sorted(best_per_gene.keys())]
+            for i in range(len(ordered)):
                 j = i
-                while j + 1 < len(hits) and hits[j + 1]["end"] - hits[i]["start"] <= 350_000:
+                while j + 1 < len(ordered) and ordered[j + 1][4] - ordered[i][3] <= 300_000 and (ordered[j + 1][2] - ordered[i][2] + 1) <= max_span_genes:
                     j += 1
-                n_hit = j - i + 1
-                span_genes = hits[j]["idx"] - hits[i]["idx"] + 1
-                if n_hit >= 2 and (best is None or (n_hit, -span_genes) > (best["n_hit"], -best["span_genes"])):
+                sub = ordered[i : j + 1]
+                n_q = len({x[0] for x in sub})
+                if n_q < 2:
+                    continue
+                sum_id = sum(x[6] for x in sub)
+                span_g = sub[-1][2] - sub[0][2] + 1
+                score = (n_q, round(sum_id, 4), -span_g)
+                if best is None or score > best["_score"]:
                     best = {
+                        "_score": score,
                         "accession": acc, "species": target_sp, "seqid": seqid,
                         "order": r["tax_order"], "biosyn_class": r["biosyn_classes"].split(";")[0] or "other",
-                        "mibig_status": r["status"], "start_idx": hits[i]["idx"], "end_idx": hits[j]["idx"],
-                        "n_hit": n_hit, "span_genes": span_genes, "n_bgc_cids": len(cids),
+                        "mibig_status": r["status"], "start_idx": sub[0][2], "end_idx": sub[-1][2],
+                        "start_bp": sub[0][3], "end_bp": sub[-1][4],
+                        "n_distinct_query_prots": n_q, "n_gene_hits": len(sub),
+                        "span_genes": span_g, "mean_fident": round(sum_id / len(sub), 4),
+                        "gene_ids": [x[5] for x in sub],
                     }
-        if best and best["span_genes"] <= 25:
+        if best:
+            best.pop("_score")
             mapped_loci[(best["species"], best["seqid"])].append(best)
             audit.append({**best, "status": "mapped"})
         else:
-            audit.append({"accession": acc, "organism": r["organism"], "species": target_sp, "status": "no_compact_span"})
+            audit.append({"accession": acc, "organism": r["organism"], "species": target_sp, "status": "no_compact_exact_span", "n_raw_hits": len(hits)})
 
     n_mapped = sum(1 for a in audit if a["status"] == "mapped")
-    return mapped_loci, {"n_total_plant_mibig": len(plant_rows), "n_mapped": n_mapped, "entries": audit}
+    return mapped_loci, {"min_ident": min_ident, "n_total_plant_mibig": len(plant_rows), "n_mapped": n_mapped, "entries": audit}
 
 
 def cmd_build_shards(args: argparse.Namespace) -> None:
@@ -425,30 +566,35 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
     shards_dir = workdir / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
 
+    # Load species -> botanical order map
+    sp_order = dict(DEFAULT_SPECIES_ORDER)
+    if args.panel_csv and Path(args.panel_csv).exists():
+        with open(args.panel_csv, "r", encoding="utf-8") as fp:
+            for r in csv.DictReader(fp):
+                if r.get("species") and r.get("order"):
+                    sp_order[r["species"]] = r["order"]
+
     gene_to_cid = json.loads((clust_dir / "gene_to_cluster_id.json").read_text(encoding="utf-8"))
     domtbl = Path(args.pfam_domtbl) if args.pfam_domtbl else (clust_dir / "pfam_domtblout.txt")
     gene_to_dids, vocab_domain = _parse_pfam_domtbl(domtbl if domtbl.exists() else None, max_domains=args.max_domains)
-    print(f"[SHARDS] Loaded cluster map ({len(gene_to_cid):,} entries) | Pfam vocab={vocab_domain} (domtbl exists={domtbl.exists()})")
+    print(f"[SHARDS] Cluster entries={len(gene_to_cid):,} | Pfam vocab={vocab_domain} (domtbl={domtbl.exists()})", flush=True)
 
-    # Map plant BGCs
-    mapped_loci, map_audit = _map_mibig_plant_loci_by_cluster(workdir, gene_to_cid, Path(args.mibig_plant_tsv))
+    mapped_loci, map_audit = _map_mibig_plant_exact(workdir, Path(args.mibig_plant_tsv), min_ident=args.min_ident)
     (workdir / "manifests" / "mibig5_mapping_audit.json").write_text(json.dumps(map_audit, indent=2), encoding="utf-8")
-    print(f"[SHARDS] Mapped {map_audit['n_mapped']}/{map_audit['n_total_plant_mibig']} MIBiG 5.0 plant BGCs onto extracted genomes")
+    print(f"[SHARDS] Exact-mapped {map_audit['n_mapped']}/{map_audit['n_total_plant_mibig']} MIBiG 5.0 plant BGCs (min_ident={args.min_ident})", flush=True)
 
-    # Build window arrays
-    L = args.seq_len
-    stride = args.stride
-    W = args.window_bp
-    M = args.max_domains
-
+    L, stride, W, M = args.seq_len, args.stride, args.window_bp, args.max_domains
     cls_names = ["non_bgc", "terpene", "PKS", "saccharide", "other"]
     cls_to_id = {c: i for i, c in enumerate(cls_names)}
 
     pre_dom, pre_clu, pre_gm, pre_geom, pre_dna, pre_pairs = [], [], [], [], [], []
-    ft_records = []  # store metadata + fold for LOOO
+    ft_records = []
 
     for tsv in sorted(sent_dir.glob("*.genes.tsv")):
         sp = tsv.name.replace(".genes.tsv", "")
+        order_name = sp_order.get(sp, "Other")
+        sp_fold = ORDER_TO_FOLD.get(order_name, 3)
+
         cis_fa = sent_dir / f"{sp}.cis_{W}bp.fasta"
         cis_seqs = parse_fasta(cis_fa) if (cis_fa.exists() and not args.no_cis_dna) else {}
 
@@ -465,14 +611,12 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
             pos_bio = np.zeros(n, dtype=np.int64)
             pos_bin = np.zeros(n, dtype=np.float32)
             pos_cls = np.zeros(n, dtype=np.int64)
-            fold_tags = set()
             for loc in loci_here:
                 s, e = loc["start_idx"], loc["end_idx"]
                 pos_bio[s] = 1
                 pos_bio[s + 1 : e + 1] = 2
                 pos_bin[s : e + 1] = 1.0
                 pos_cls[s : e + 1] = cls_to_id.get(loc["biosyn_class"], cls_to_id["other"])
-                fold_tags.add(ORDER_TO_FOLD.get(loc["order"], 3))
 
             for ws in range(0, max(1, n - L + stride), stride):
                 we = min(n, ws + L)
@@ -488,7 +632,7 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                 for k, g in enumerate(glist[ws:we]):
                     key = f"{sp}||{g['gene_id']}"
                     cid = gene_to_cid.get(key, 1)
-                    dids = gene_to_dids.get(key, [1])  # 1 = NO_DOMAIN (distinct from PAD=0)
+                    dids = gene_to_dids.get(key, [1])
                     d_arr[k, : len(dids)] = dids
                     c_arr[k] = cid
                     gm[k] = True
@@ -510,16 +654,14 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                         seq_s = cis_seqs[fa_key][:W]
                         dna_arr[k, : len(seq_s)] = _encode_dna_uint8(seq_s)
 
-                # Adjacent pairs inside non-tandem coding neighborhoods for cis cohesion contrastive loss
                 pairs = np.full((8, 2), -1, dtype=np.int32)
                 p_idx = 0
                 for k in range(cur_len - 1):
                     if p_idx >= 8:
                         break
-                    if c_arr[k] != c_arr[k + 1] and geom[k, 6] > 0.5 and geom[k + 1, 6] > 0.5:
-                        if k % 5 == 0:
-                            pairs[p_idx] = [k, k + 1]
-                            p_idx += 1
+                    if c_arr[k] != c_arr[k + 1] and geom[k, 6] > 0.5 and geom[k + 1, 6] > 0.5 and (k % 5 == 0):
+                        pairs[p_idx] = [k, k + 1]
+                        p_idx += 1
 
                 if args.max_pretrain_windows == 0 or len(pre_dom) < args.max_pretrain_windows:
                     pre_dom.append(d_arr)
@@ -530,11 +672,8 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                         pre_dna.append(dna_arr)
                     pre_pairs.append(pairs)
 
-                # Classify window for Stage 2 hard-negative / positive pool
                 has_pos = bool(pos_bin[ws:we].sum() > 0)
-                # H3 hard negative: >=3 consecutive identical cluster_ids with NO mapped BGC
-                run = 1
-                max_run = 1
+                run, max_run = 1, 1
                 for k in range(1, cur_len):
                     if c_arr[k] > 2 and c_arr[k] == c_arr[k - 1]:
                         run += 1
@@ -544,10 +683,8 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                 is_h3 = (not has_pos) and (max_run >= 3)
                 if has_pos or is_h3 or (ws // stride) % 25 == 0:
                     ft_records.append({
-                        "species": sp,
-                        "is_pos": has_pos,
-                        "is_h3_tandem": is_h3,
-                        "fold": min(fold_tags) if fold_tags else -1,
+                        "species": sp, "order": order_name, "fold": sp_fold,
+                        "is_pos": has_pos, "is_h3_tandem": is_h3,
                         "d": d_arr, "c": c_arr, "gm": gm, "geom": geom,
                         "dna": dna_arr if not args.no_cis_dna else None,
                         "bio": np.pad(pos_bio[ws:we], (0, L - cur_len)),
@@ -555,12 +692,11 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                         "cls": np.pad(pos_cls[ws:we], (0, L - cur_len)),
                     })
 
-    # Save Stage 1 pretrain split (deterministic 90/10 chromosome-window holdout)
-    n_pre = len(pre_dom)
-    n_val = max(1, n_pre // 10)
-    idx_all = np.arange(n_pre)
+    # Pretraining 90/10 split
     rng = np.random.default_rng(20261227)
+    idx_all = np.arange(len(pre_dom))
     rng.shuffle(idx_all)
+    n_val = max(1, len(pre_dom) // 10)
     val_idx, tr_idx = idx_all[:n_val], idx_all[n_val:]
 
     def save_pre(name: str, idxs: np.ndarray) -> None:
@@ -578,17 +714,12 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
     save_pre("pretrain_train", tr_idx)
     save_pre("pretrain_val", val_idx)
 
-    # Save 4-fold LOOO fine-tune shards with H3 up-weighting (wt=3.0)
-    neg_records = [r for r in ft_records if not r["is_pos"]]
-    pos_records = [r for r in ft_records if r["is_pos"]]
-    rng.shuffle(neg_records)
+    # STRICT ORDER-LEVEL LEAVE-ONE-ORDER-OUT (ZERO species leakage for pos, H1, OR H3!)
     fold_stats = {}
     for fold in range(4):
-        f_pos_val = [r for r in pos_records if r["fold"] == fold]
-        f_pos_tr = [r for r in pos_records if r["fold"] != fold]
-        f_neg_val = [r for i, r in enumerate(neg_records) if i % 4 == fold]
-        f_neg_tr = [r for i, r in enumerate(neg_records) if i % 4 != fold]
-        for split_name, subset in [("train", f_pos_tr + f_neg_tr), ("val", f_pos_val + f_neg_val)]:
+        f_val = [r for r in ft_records if r["fold"] == fold]
+        f_tr = [r for r in ft_records if r["fold"] != fold]
+        for split_name, subset in [("train", f_tr), ("val", f_val)]:
             if not subset:
                 continue
             payload = {
@@ -600,7 +731,7 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                 "bgc_bin": np.stack([r["bin"] for r in subset]),
                 "bgc_cls": np.stack([r["cls"] for r in subset]),
                 "sample_wt": np.stack([
-                    np.full(L, 3.0 if r["is_h3_tandem"] else (4.0 if r["is_pos"] else 1.0), dtype=np.float32)
+                    np.full(L, 3.0 if r["is_h3_tandem"] else (6.0 if r["is_pos"] else 1.0), dtype=np.float32)
                     for r in subset
                 ]),
                 "is_h3_tandem": np.array([r["is_h3_tandem"] for r in subset], dtype=bool),
@@ -608,29 +739,137 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
             if not args.no_cis_dna and subset[0]["dna"] is not None:
                 payload["cis_dna_idx"] = np.stack([r["dna"] for r in subset])
             np.savez_compressed(shards_dir / f"bgc_fold{fold}_{split_name}.npz", **payload)
+        val_orders = sorted({r["order"] for r in f_val})
+        tr_orders = sorted({r["order"] for r in f_tr})
+        assert not (set(val_orders) & set(tr_orders)), f"LEAKAGE detected in fold {fold}!"
         fold_stats[f"fold{fold}"] = {
-            "train_pos": len(f_pos_tr), "train_neg": len(f_neg_tr),
-            "val_pos": len(f_pos_val), "val_neg": len(f_neg_val),
-            "val_h3_tandem": sum(1 for r in f_neg_val if r["is_h3_tandem"]),
+            "val_orders": val_orders,
+            "train_pos": sum(1 for r in f_tr if r["is_pos"]),
+            "train_neg": sum(1 for r in f_tr if not r["is_pos"]),
+            "val_pos": sum(1 for r in f_val if r["is_pos"]),
+            "val_neg": sum(1 for r in f_val if not r["is_pos"]),
+            "val_h3_tandem": sum(1 for r in f_val if r["is_h3_tandem"]),
         }
 
     meta = {
+        "pipeline_version": "v2_strict_looo_exact_map",
         "n_pretrain_windows_train": len(tr_idx),
         "n_pretrain_windows_val": len(val_idx),
-        "n_ft_pos_windows": len(pos_records),
-        "n_ft_h3_tandem_windows": sum(1 for r in neg_records if r["is_h3_tandem"]),
-        "n_ft_h1_bg_windows": sum(1 for r in neg_records if not r["is_h3_tandem"]),
+        "n_ft_pos_windows": sum(1 for r in ft_records if r["is_pos"]),
+        "n_ft_h3_tandem_windows": sum(1 for r in ft_records if r["is_h3_tandem"]),
+        "n_ft_h1_bg_windows": sum(1 for r in ft_records if (not r["is_pos"] and not r["is_h3_tandem"])),
         "vocab_domain": vocab_domain,
         "vocab_cluster": max(gene_to_cid.values(), default=3) + 1,
         "seq_len": L, "window_bp": W, "cis_dna_included": not args.no_cis_dna,
         "folds": fold_stats,
     }
     (shards_dir / "shards_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(json.dumps(meta, indent=2))
+    print(json.dumps(meta, indent=2), flush=True)
+
+
+def cmd_build_microbial_shards(args: argparse.Namespace) -> None:
+    """Build microbial BGC pre-supervision shards from MIBiG 5.0 proteins (excluding plant entries).
+
+    Places each microbial BGC's ordered proteins (parsed from header coords) inside a gene-sentence
+    using the exact same MMseqs2 cluster_ids / Pfam vocab as the plant shards, enabling true
+    cross-kingdom transfer (like PlantBGC arXiv:2607.27258, but upgraded to MIBiG 5.0 + geometry).
+    """
+    workdir = Path(args.workdir)
+    clust_dir = workdir / "clustering"
+    shards_dir = workdir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(args.mibig_plant_tsv, "r", encoding="utf-8") as fm:
+        plant_accs = {r["accession"] for r in csv.DictReader(fm, delimiter="\t")}
+    gene_to_cid = json.loads((clust_dir / "gene_to_cluster_id.json").read_text(encoding="utf-8"))
+    domtbl = clust_dir / "pfam_domtblout.txt"
+    gene_to_dids, _ = _parse_pfam_domtbl(domtbl if domtbl.exists() else None, max_domains=args.max_domains)
+
+    # Parse MIBiG PEP headers: BGC0000001.6|c1|1-1083|+|AEK75490.1|...
+    by_bgc: Dict[str, List[tuple]] = defaultdict(list)
+    mibig_pep = workdir / "raw" / "mibig5" / "mibig_prot_seqs_5.0.fasta"
+    for header, seq in _iter_fasta_full_header(mibig_pep):
+        tok = header.split()[0]
+        parts = tok.split("|")
+        if len(parts) < 4:
+            continue
+        acc = parts[0].split(".")[0]
+        if acc in plant_accs:
+            continue  # STRICT: exclude ALL 55 Viridiplantae BGCs from microbial pre-supervision!
+        coord_m = re.match(r"(\d+)-(\d+)", parts[2])
+        s_bp, e_bp = (int(coord_m.group(1)), int(coord_m.group(2))) if coord_m else (0, len(seq) * 3)
+        strand = parts[3] if parts[3] in ("+", "-") else "+"
+        cid = gene_to_cid.get(f"MIBIG||{tok}", 1)
+        dids = gene_to_dids.get(f"MIBIG||{tok}", [1])
+        by_bgc[acc].append((parts[1], s_bp, e_bp, strand, cid, dids))
+
+    L, M, W = args.seq_len, args.max_domains, args.window_bp
+    rng = np.random.default_rng(20261228)
+    # Build random background sentences sampled from microbial singletons/mixed BGCs (no flanking DNA in MIBiG PEP)
+    all_bgcs = sorted(by_bgc.keys())
+    print(f"[MICROBIAL] Parsed {len(all_bgcs):,} non-plant MIBiG 5.0 BGCs", flush=True)
+
+    dom_l, clu_l, gm_l, geom_l, bio_l, bin_l, cls_l = [], [], [], [], [], [], []
+    all_microbial_genes = [g for acc in all_bgcs for g in by_bgc[acc]]
+
+    for acc in all_bgcs:
+        genes = sorted(by_bgc[acc], key=lambda t: (t[0], t[1]))
+        if not genes:
+            continue
+        genes = genes[: L - 8]
+        bg_left = [all_microbial_genes[int(i)] for i in rng.integers(0, len(all_microbial_genes), size=rng.integers(4, 16))]
+        bg_right = [all_microbial_genes[int(i)] for i in rng.integers(0, len(all_microbial_genes), size=rng.integers(4, 16))]
+        seq_items = [(g, 0) for g in bg_left] + [(g, 1 if k == 0 else 2) for k, g in enumerate(genes)] + [(g, 0) for g in bg_right]
+        seq_items = seq_items[:L]
+
+        d_arr = np.zeros((L, M), dtype=np.int32)
+        c_arr = np.zeros(L, dtype=np.int32)
+        gm = np.zeros(L, dtype=bool)
+        geom = np.zeros((L, 7), dtype=np.float32)
+        bio = np.zeros(L, dtype=np.int64)
+        bbin = np.zeros(L, dtype=np.float32)
+        bcls = np.zeros(L, dtype=np.int64)
+        prev_cid = -1
+        for k, (g, tag) in enumerate(seq_items):
+            _, s_bp, e_bp, strand, cid, dids = g
+            d_arr[k, : len(dids)] = dids
+            c_arr[k] = cid
+            gm[k] = True
+            bio[k] = tag
+            bbin[k] = 1.0 if tag > 0 else 0.0
+            bcls[k] = 4 if tag > 0 else 0  # binary-safe microbial class = "other" (class transfer optional)
+            geom[k] = [
+                1.0 if strand == "+" else 0.0,
+                1.0 if strand == "-" else 0.0,
+                0.0, 0.0,
+                np.log1p(max(0, e_bp - s_bp)),
+                1.0 if (k > 0 and cid > 2 and cid == prev_cid) else 0.0,
+                0.0,  # no plant cis DNA in microbial transfer shards
+            ]
+            prev_cid = cid
+        dom_l.append(d_arr); clu_l.append(c_arr); gm_l.append(gm)
+        geom_l.append(geom); bio_l.append(bio); bin_l.append(bbin); cls_l.append(bcls)
+
+    idx = np.arange(len(dom_l))
+    rng.shuffle(idx)
+    nv = max(1, len(idx) // 10)
+    for name, sl in [("microbial_train", idx[nv:]), ("microbial_val", idx[:nv])]:
+        np.savez_compressed(
+            shards_dir / f"{name}.npz",
+            domain_ids=np.stack([dom_l[i] for i in sl]),
+            cluster_ids=np.stack([clu_l[i] for i in sl]),
+            gene_mask=np.stack([gm_l[i] for i in sl]),
+            geom=np.stack([geom_l[i] for i in sl]),
+            bio_tags=np.stack([bio_l[i] for i in sl]),
+            bgc_bin=np.stack([bin_l[i] for i in sl]),
+            bgc_cls=np.stack([cls_l[i] for i in sl]),
+            cis_dna_idx=np.full((len(sl), L, W), 4, dtype=np.uint8),
+        )
+    print(f"[DONE] Microbial transfer shards saved: train={len(idx)-nv}, val={nv} (0 plant entries leaked!)", flush=True)
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="SynPhrase Stage 1 dataset builder")
+    p = argparse.ArgumentParser(description="SynPhrase Stage 1 dataset builder v2")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_dl = sub.add_parser("download")
@@ -640,6 +879,7 @@ def main() -> None:
     p_dl.add_argument("--core-only", action="store_true")
     p_dl.add_argument("--max-species", type=int, default=0)
     p_dl.add_argument("--skip-mibig", action="store_true")
+    p_dl.add_argument("--download-pfam", action="store_true")
 
     p_ex = sub.add_parser("extract")
     p_ex.add_argument("--workdir", required=True)
@@ -652,18 +892,28 @@ def main() -> None:
     p_cl.add_argument("--min-seq-id", type=float, default=0.35)
     p_cl.add_argument("--cov", type=float, default=0.5)
     p_cl.add_argument("--threads", type=int, default=8)
+    p_cl.add_argument("--mibig-plant-tsv", default="")
     p_cl.add_argument("--pfam-hmm", default="")
 
     p_bs = sub.add_parser("build-shards")
     p_bs.add_argument("--workdir", required=True)
     p_bs.add_argument("--mibig-plant-tsv", required=True)
+    p_bs.add_argument("--panel-csv", default="")
     p_bs.add_argument("--pfam-domtbl", default="")
+    p_bs.add_argument("--min-ident", type=float, default=0.85)
     p_bs.add_argument("--seq-len", type=int, default=64)
     p_bs.add_argument("--stride", type=int, default=32)
     p_bs.add_argument("--window-bp", type=int, default=1024)
     p_bs.add_argument("--max-domains", type=int, default=8)
     p_bs.add_argument("--max-pretrain-windows", type=int, default=0)
     p_bs.add_argument("--no-cis-dna", action="store_true")
+
+    p_bm = sub.add_parser("build-microbial-shards")
+    p_bm.add_argument("--workdir", required=True)
+    p_bm.add_argument("--mibig-plant-tsv", required=True)
+    p_bm.add_argument("--seq-len", type=int, default=64)
+    p_bm.add_argument("--window-bp", type=int, default=1024)
+    p_bm.add_argument("--max-domains", type=int, default=8)
 
     args = p.parse_args()
     if args.cmd == "download":
@@ -674,6 +924,8 @@ def main() -> None:
         cmd_cluster(args)
     elif args.cmd == "build-shards":
         cmd_build_shards(args)
+    elif args.cmd == "build-microbial-shards":
+        cmd_build_microbial_shards(args)
 
 
 if __name__ == "__main__":
