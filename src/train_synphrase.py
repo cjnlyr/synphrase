@@ -41,6 +41,7 @@ ABLATION_PRESETS: Dict[str, dict] = {
     "B2_pfam_only": dict(use_cis_cnn=False, use_phrase_cnn=False, use_geometry=False, use_cluster_id=False),
     "B3_no_cnn":    dict(use_cis_cnn=False, use_phrase_cnn=False, use_geometry=True,  use_cluster_id=True),
     "B4_no_cis":    dict(use_cis_cnn=False, use_phrase_cnn=True,  use_geometry=True,  use_cluster_id=True),
+    "B5_cis_only":  dict(use_cis_cnn=True,  use_phrase_cnn=False, use_geometry=True,  use_cluster_id=True),
     "B5_full":      dict(use_cis_cnn=True,  use_phrase_cnn=True,  use_geometry=True,  use_cluster_id=True),
 }
 
@@ -268,8 +269,14 @@ def run_training(args: argparse.Namespace) -> dict:
         state = ckpt["model_state"] if "model_state" in ckpt else ckpt
         missing, unexpected = model.load_state_dict(state, strict=False)
         print(f"[INIT] Loaded {args.init_ckpt} | missing={len(missing)} unexpected={len(unexpected)}")
+    if args.freeze_cis and hasattr(model, "cis_cnn"):
+        for mod_name in ("cis_cnn", "cis_to_word", "cis_cohesion_head"):
+            if hasattr(model, mod_name):
+                for prm in getattr(model, mod_name).parameters():
+                    prm.requires_grad = False
+        print("[FREEZE] Froze Cis-CNN weights (prevents AdamW weight decay during microbial transfer)")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    opt = torch.optim.AdamW([prm for prm in model.parameters() if prm.requires_grad], lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs))
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
@@ -423,6 +430,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cis-nce-weight", type=float, default=0.2)
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--no-amp", action="store_true")
+    p.add_argument("--freeze-cis", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--data-kind", choices=["REAL_DATA", "SYNTHETIC_SOFTWARE_SMOKE"], default="REAL_DATA")
     p.add_argument("--overwrite", action="store_true")
