@@ -1,0 +1,164 @@
+"""Comprehensive SynPhrase evaluator: H3 tandem hard negatives, boundary recovery,
+median IoU, length ratio, and terpene vs non-terpene stratification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import List, Tuple
+
+import numpy as np
+import torch
+from sklearn.metrics import average_precision_score, roc_auc_score
+from torch.utils.data import DataLoader
+
+from synphrase_model import SynPhraseConfig, SynPhraseModel
+from train_synphrase import GeneSentenceNPZDataset, idx_to_onehot4
+
+
+def _extract_spans(binary_arr: np.ndarray, min_len: int = 2) -> List[Tuple[int, int]]:
+    spans = []
+    in_s = False
+    st = 0
+    for i, v in enumerate(binary_arr):
+        if v and not in_s:
+            in_s = True
+            st = i
+        elif not v and in_s:
+            if i - st >= min_len:
+                spans.append((st, i - 1))
+            in_s = False
+    if in_s and len(binary_arr) - st >= min_len:
+        spans.append((st, len(binary_arr) - 1))
+    return spans
+
+
+def _span_iou(a: Tuple[int, int], b: Tuple[int, int]) -> float:
+    inter = max(0, min(a[1], b[1]) - max(a[0], b[0]) + 1)
+    if inter == 0:
+        return 0.0
+    union = (a[1] - a[0] + 1) + (b[1] - b[0] + 1) - inter
+    return inter / float(union)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--val-npz", required=True)
+    p.add_argument("--out-json", required=True)
+    p.add_argument("--threshold", type=float, default=0.5)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--cpu", action="store_true")
+    args = p.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    ckpt = torch.load(args.ckpt, map_location=device)
+    cfg = SynPhraseConfig(**ckpt["config"])
+    model = SynPhraseModel(cfg).to(device).eval()
+    model.load_state_dict(ckpt["model_state"])
+
+    ds = GeneSentenceNPZDataset(Path(args.val_npz))
+    raw = np.load(args.val_npz)
+    h3_win = raw["is_h3_tandem"].astype(bool) if "is_h3_tandem" in raw else np.zeros(len(ds), dtype=bool)
+    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False)
+
+    probs_all, y_all, cls_all, gm_all, h3_gene_all = [], [], [], [], []
+    w_offset = 0
+    with torch.no_grad():
+        for batch in loader:
+            dom = batch["domain_ids"].to(device)
+            clu = batch["cluster_ids"].to(device)
+            gm = batch["gene_mask"].to(device)
+            geom = batch["geom"].to(device)
+            cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
+            out = model(dom, gm, clu, None, cis, geom)
+            pr = torch.sigmoid(out["bgc_bin_logits"]).cpu().numpy()
+            probs_all.append(pr)
+            y_all.append(batch["bgc_bin"].numpy().astype(np.int64))
+            cls_all.append(batch["bgc_cls"].numpy().astype(np.int64))
+            gm_np = gm.cpu().numpy().astype(bool)
+            gm_all.append(gm_np)
+            bsz = pr.shape[0]
+            h3_batch = np.repeat(h3_win[w_offset : w_offset + bsz, None], pr.shape[1], axis=1)
+            h3_gene_all.append(h3_batch)
+            w_offset += bsz
+
+    probs = np.concatenate(probs_all, axis=0)
+    yt_2d = np.concatenate(y_all, axis=0)
+    cls_2d = np.concatenate(cls_all, axis=0)
+    gm_2d = np.concatenate(gm_all, axis=0)
+    h3_2d = np.concatenate(h3_gene_all, axis=0)
+
+    p_flat = probs[gm_2d]
+    y_flat = yt_2d[gm_2d]
+    c_flat = cls_2d[gm_2d]
+    h3_flat = h3_2d[gm_2d]
+
+    def metric_pack(mask: np.ndarray) -> dict:
+        ym, pm = y_flat[mask], p_flat[mask]
+        if len(ym) == 0 or ym.sum() == 0 or ym.sum() == len(ym):
+            return {"n": int(len(ym)), "pos": int(ym.sum()), "auprc": None, "auroc": None}
+        return {
+            "n": int(len(ym)), "pos": int(ym.sum()),
+            "auprc": round(float(average_precision_score(ym, pm)), 6),
+            "auroc": round(float(roc_auc_score(ym, pm)), 6),
+        }
+
+    # Span-level recovery & compactness metrics (compare directly vs PlantBGC / plantiSMASH)
+    ious, len_ratios, exact_100 = [], [], []
+    for i in range(probs.shape[0]):
+        L_v = int(gm_2d[i].sum())
+        true_spans = _extract_spans(yt_2d[i, :L_v], min_len=2)
+        if not true_spans:
+            continue
+        pred_spans = _extract_spans(probs[i, :L_v] >= args.threshold, min_len=2)
+        for ts in true_spans:
+            t_len = ts[1] - ts[0] + 1
+            best_iou = 0.0
+            best_cov = 0.0
+            best_ratio = 0.0
+            for ps in pred_spans:
+                iou = _span_iou(ts, ps)
+                inter = max(0, min(ts[1], ps[1]) - max(ts[0], ps[0]) + 1)
+                cov = inter / float(t_len)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_cov = cov
+                    best_ratio = (ps[1] - ps[0] + 1) / float(t_len)
+            ious.append(best_iou)
+            exact_100.append(1.0 if best_cov >= 1.0 else 0.0)
+            if best_ratio > 0:
+                len_ratios.append(best_ratio)
+
+    # Terpene (cls==1) vs Non-terpene (cls>1) gene-level recall against ALL negatives
+    neg_mask = (y_flat == 0)
+    terp_mask = (c_flat == 1) | neg_mask
+    non_terp_mask = (c_flat >= 2) | neg_mask
+
+    res = {
+        "ckpt": args.ckpt,
+        "val_npz": args.val_npz,
+        "threshold": args.threshold,
+        "metrics": {
+            "all": metric_pack(np.ones(len(y_flat), dtype=bool)),
+            "pos_vs_h3_tandem": metric_pack((y_flat == 1) | h3_flat),
+            "pos_vs_h1_bg": metric_pack((y_flat == 1) | (~h3_flat)),
+            "terpene_vs_neg": metric_pack(terp_mask),
+            "non_terpene_vs_neg": metric_pack(non_terp_mask),
+        },
+        "span_metrics": {
+            "n_true_spans": len(ious),
+            "strict_100_recovery": round(float(np.mean(exact_100)), 4) if exact_100 else None,
+            "median_iou": round(float(np.median(ious)), 4) if ious else None,
+            "median_len_ratio_matched": round(float(np.median(len_ratios)), 4) if len_ratios else None,
+        },
+    }
+    Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+    print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()
