@@ -37,12 +37,20 @@ from synphrase_model import (
     info_nce_cohesion_loss,
 )
 
+V2_DILATIONS = (1, 2, 4, 8, 16, 32, 64)  # Receptive field = 11 + 4*127 = 519 bp inside 1024 bp promoter
+
 ABLATION_PRESETS: Dict[str, dict] = {
+    # v1 presets (preserved verbatim for backward compatibility with running v1 checkpoints)
     "B2_pfam_only": dict(use_cis_cnn=False, use_phrase_cnn=False, use_geometry=False, use_cluster_id=False),
     "B3_no_cnn":    dict(use_cis_cnn=False, use_phrase_cnn=False, use_geometry=True,  use_cluster_id=True),
     "B4_no_cis":    dict(use_cis_cnn=False, use_phrase_cnn=True,  use_geometry=True,  use_cluster_id=True),
     "B5_cis_only":  dict(use_cis_cnn=True,  use_phrase_cnn=False, use_geometry=True,  use_cluster_id=True),
     "B5_full":      dict(use_cis_cnn=True,  use_phrase_cnn=True,  use_geometry=True,  use_cluster_id=True),
+    # v2 clean cluster-free 2x2 presets (eliminates 112k discrete cluster_id OOV collapse; 519bp Cis-CNN RF)
+    "V2_pfam_base": dict(use_cis_cnn=False, use_phrase_cnn=False, use_geometry=True,  use_cluster_id=False),
+    "V2_phrase":    dict(use_cis_cnn=False, use_phrase_cnn=True,  use_geometry=True,  use_cluster_id=False),
+    "V2_cis":       dict(use_cis_cnn=True,  use_phrase_cnn=False, use_geometry=True,  use_cluster_id=False, cis_dilations=V2_DILATIONS),
+    "V2_full":      dict(use_cis_cnn=True,  use_phrase_cnn=True,  use_geometry=True,  use_cluster_id=False, cis_dilations=V2_DILATIONS),
 }
 
 
@@ -92,6 +100,7 @@ class GeneSentenceNPZDataset(Dataset):
         self.bgc_cls = data["bgc_cls"] if "bgc_cls" in data else None
         self.sample_wt = data["sample_wt"].astype(np.float32) if "sample_wt" in data else None
         self.pos_pairs = data["pos_pairs"] if "pos_pairs" in data else None
+        self.prot_emb = data["prot_emb"].astype(np.float32) if "prot_emb" in data else None
 
     def __len__(self) -> int:
         return int(self.domain_ids.shape[0])
@@ -103,6 +112,8 @@ class GeneSentenceNPZDataset(Dataset):
             "gene_mask": torch.from_numpy(self.gene_mask[idx]),
             "geom": torch.from_numpy(self.geom[idx]),
         }
+        if self.prot_emb is not None:
+            item["prot_emb"] = torch.from_numpy(self.prot_emb[idx])
         if self.cis_dna_idx is not None:
             item["cis_dna_idx"] = torch.from_numpy(self.cis_dna_idx[idx].astype(np.int64))
         if self.bio_tags is not None:
@@ -217,6 +228,70 @@ def make_synthetic_smoke_npz(path: Path, n: int = 32, L: int = 24, M: int = 4, W
     )
 
 
+def filter_nonoverlap_divergent_pairs(
+    pos_pairs: torch.Tensor, geom: torch.Tensor, cis_len: int
+) -> tuple[list[torch.Tensor], int]:
+    """Filter out adjacent divergent (- / +) pairs whose 5' cis windows physically overlap.
+
+    Prevents RCEquivariantMotifConv1d + InfoNCE from cheating via reverse-complement sequence
+    duplication across shared bidirectional promoters.
+    geom channels: [is_plus, is_minus, log1p(left_gap), log1p(right_gap), log1p(cds), tandem, valid_frac]
+    """
+    filtered: list[torch.Tensor] = []
+    n_dropped = 0
+    offset = 0
+    B, L, _ = geom.shape
+    min_safe_gap = 2.0 * float(cis_len)
+    for b in range(B):
+        valid_p = pos_pairs[b][(pos_pairs[b, :, 0] >= 0) & (pos_pairs[b, :, 1] >= 0)]
+        keep = []
+        for idx_p in range(valid_p.shape[0]):
+            a = int(valid_p[idx_p, 0].item())
+            c = int(valid_p[idx_p, 1].item())
+            if a == c or a >= L or c >= L:
+                continue
+            lo, hi = (a, c) if a < c else (c, a)
+            if hi - lo == 1:
+                lo_minus = bool(geom[b, lo, 1].item() > 0.5)
+                hi_plus = bool(geom[b, hi, 0].item() > 0.5)
+                right_gap = math.expm1(float(geom[b, lo, 3].item()))
+                if lo_minus and hi_plus and right_gap < min_safe_gap:
+                    n_dropped += 1
+                    continue
+            keep.append([a + offset, c + offset])
+        if keep:
+            filtered.append(torch.tensor(keep, device=pos_pairs.device, dtype=torch.long))
+        offset += L
+    return filtered, n_dropped
+
+
+def split_stratified_inner_val(ds: GeneSentenceNPZDataset, val_frac: float, seed: int) -> tuple[list[int], list[int]]:
+    """Split train_npz into disjoint inner_train / inner_val stratified by positive-containing windows.
+
+    Keeps the held-out botanical-order val_npz 100% blind during checkpoint epoch selection.
+    """
+    n = len(ds)
+    if n < 6 or val_frac <= 0.0:
+        return list(range(n)), []
+    rng = random.Random(seed + 1777)
+    if ds.bgc_bin is not None:
+        pos_idx = [i for i in range(n) if float(ds.bgc_bin[i].sum()) > 0.0]
+        neg_idx = [i for i in range(n) if float(ds.bgc_bin[i].sum()) == 0.0]
+    else:
+        pos_idx, neg_idx = [], list(range(n))
+    rng.shuffle(pos_idx)
+    rng.shuffle(neg_idx)
+    if len(pos_idx) < 2:
+        # Cannot reserve a positive inner-val window without starving training
+        return list(range(n)), []
+    n_vp = max(1, min(len(pos_idx) - 1, int(round(len(pos_idx) * val_frac))))
+    n_vn = max(1, min(len(neg_idx) - 1, int(round(len(neg_idx) * val_frac)))) if len(neg_idx) >= 2 else 0
+    val_ids = sorted(pos_idx[:n_vp] + neg_idx[:n_vn])
+    val_set = set(val_ids)
+    tr_ids = [i for i in range(n) if i not in val_set]
+    return tr_ids, val_ids
+
+
 def save_atomic_json(path: Path, payload: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -244,14 +319,38 @@ def run_training(args: argparse.Namespace) -> dict:
 
     train_ds = GeneSentenceNPZDataset(train_path)
     val_ds = GeneSentenceNPZDataset(val_path)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
+    selection_mode = args.selection_mode
+    inner_val_loader = None
+    n_inner_train, n_inner_val = len(train_ds), 0
+    if args.stage == "finetune" and selection_mode == "inner_val":
+        tr_ids, iv_ids = split_stratified_inner_val(train_ds, args.inner_val_frac, args.seed)
+        if iv_ids:
+            train_sub = torch.utils.data.Subset(train_ds, tr_ids)
+            iv_sub = torch.utils.data.Subset(train_ds, iv_ids)
+            train_loader = DataLoader(train_sub, batch_size=args.batch_size, shuffle=True, drop_last=False)
+            inner_val_loader = DataLoader(iv_sub, batch_size=args.batch_size, shuffle=False, drop_last=False)
+            n_inner_train, n_inner_val = len(tr_ids), len(iv_ids)
+            print(f"[BLIND_SPLIT] selection=inner_val | inner_train={n_inner_train} inner_val={n_inner_val} (held-out val_npz 100% blind)")
+        else:
+            print("[BLIND_SPLIT] Too few positive windows for inner_val; falling back to fixed_last (val_npz stays 100% blind)")
+            selection_mode = "fixed_last"
+            train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
+    else:
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, drop_last=False)
 
-    preset_kw = ABLATION_PRESETS[args.preset]
+    preset_kw = dict(ABLATION_PRESETS[args.preset])
+    if args.cis_dilations:
+        preset_kw["cis_dilations"] = tuple(int(x) for x in args.cis_dilations.split(",") if x.strip())
+    prot_dim = args.prot_emb_dim
+    use_prot_mlm = bool(args.use_prot_emb_mlm)
+    if prot_dim == 0 and train_ds.prot_emb is not None and args.use_prot_emb:
+        prot_dim = int(train_ds.prot_emb.shape[-1])
     cfg = SynPhraseConfig(
         vocab_domain=args.vocab_domain,
         vocab_cluster=args.vocab_cluster,
-        prot_emb_dim=args.prot_emb_dim,
+        prot_emb_dim=prot_dim,
+        use_prot_emb_mlm=use_prot_mlm and (prot_dim > 0),
         d_model=args.d_model,
         n_heads=args.n_heads,
         n_layers=args.n_layers,
@@ -283,7 +382,49 @@ def run_training(args: argparse.Namespace) -> dict:
     history = []
     best_metric = float("inf") if args.stage == "pretrain" else -1.0
     best_ckpt = out_dir / "best.pt"
+    last_ckpt = out_dir / "last.pt"
+    n_divergent_dropped = 0
     t0 = time.time()
+
+    def eval_loader_metrics(loader_obj: DataLoader) -> tuple[float, Optional[float], Optional[float], Optional[float]]:
+        vl_sum, steps_e = 0.0, 0
+        yt_l, ys_l = [], []
+        with torch.no_grad():
+            for batch in loader_obj:
+                dom = batch["domain_ids"].to(device)
+                clu = batch["cluster_ids"].to(device)
+                gm = batch["gene_mask"].to(device)
+                geom = batch["geom"].to(device)
+                pe = batch["prot_emb"].to(device) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
+                cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
+                if args.stage == "pretrain":
+                    m_dom, m_clu, mlm_y, chosen = apply_mlm_mask(dom, clu, gm, cfg.use_cluster_id, mask_prob=args.mlm_mask_prob)
+                    m_pe = pe.masked_fill(chosen.unsqueeze(-1), 0.0) if pe is not None else None
+                    out = model(m_dom, gm, m_clu, m_pe, cis, geom)
+                    vl = F.cross_entropy(out["mlm_logits"].transpose(1, 2), mlm_y, ignore_index=-100)
+                    if "prot_mlm_pred" in out and pe is not None and bool(chosen.any()):
+                        cos_l = (1.0 - F.cosine_similarity(out["prot_mlm_pred"][chosen], pe[chosen], dim=-1)).mean()
+                        vl = vl + args.prot_mlm_weight * cos_l
+                else:
+                    out = model(dom, gm, clu, pe, cis, geom)
+                    bio_y = batch["bio_tags"].to(device).masked_fill(~gm, -100)
+                    bin_y = batch["bgc_bin"].to(device)
+                    vl = F.cross_entropy(out["bgc_bio_logits"].transpose(1, 2), bio_y, ignore_index=-100)
+                    probs = torch.sigmoid(out["bgc_bin_logits"])
+                    yt_l.append(bin_y[gm].cpu().numpy())
+                    ys_l.append(probs[gm].cpu().numpy())
+                vl_sum += float(vl.item())
+                steps_e += 1
+        auprc_e, p_pos_med, p_neg_p99 = None, None, None
+        if yt_l:
+            yt_np = np.concatenate(yt_l)
+            ys_np = np.concatenate(ys_l)
+            auprc_e = compute_binary_auprc(yt_np, ys_np)
+            if (yt_np == 1).any():
+                p_pos_med = float(np.median(ys_np[yt_np == 1]))
+            if (yt_np == 0).any():
+                p_neg_p99 = float(np.quantile(ys_np[yt_np == 0], 0.99))
+        return vl_sum / max(1, steps_e), auprc_e, p_pos_med, p_neg_p99
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -294,37 +435,48 @@ def run_training(args: argparse.Namespace) -> dict:
             clu = batch["cluster_ids"].to(device)
             gm = batch["gene_mask"].to(device)
             geom = batch["geom"].to(device)
+            pe = batch["prot_emb"].to(device) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
             cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 if args.stage == "pretrain":
-                    m_dom, m_clu, mlm_y, _ = apply_mlm_mask(dom, clu, gm, cfg.use_cluster_id)
-                    out = model(m_dom, gm, m_clu, None, cis, geom)
+                    m_dom, m_clu, mlm_y, chosen = apply_mlm_mask(dom, clu, gm, cfg.use_cluster_id, mask_prob=args.mlm_mask_prob)
+                    m_pe = pe.masked_fill(chosen.unsqueeze(-1), 0.0) if pe is not None else None
+                    out = model(m_dom, gm, m_clu, m_pe, cis, geom)
                     loss = F.cross_entropy(out["mlm_logits"].transpose(1, 2), mlm_y, ignore_index=-100)
+                    if "prot_mlm_pred" in out and pe is not None and bool(chosen.any()):
+                        cos_loss = (1.0 - F.cosine_similarity(out["prot_mlm_pred"][chosen], pe[chosen], dim=-1)).mean()
+                        loss = loss + args.prot_mlm_weight * cos_loss
                     if "cis_z" in out and "pos_pairs" in batch:
                         pp = batch["pos_pairs"].to(device)
-                        z_all = []
-                        pair_list = []
-                        offset = 0
-                        for b in range(pp.shape[0]):
-                            valid_p = pp[b][(pp[b, :, 0] >= 0) & (pp[b, :, 1] >= 0)]
-                            if valid_p.shape[0] > 0:
-                                pair_list.append(valid_p + offset)
-                            z_all.append(out["cis_z"][b])
-                            offset += out["cis_z"].shape[1]
+                        if args.no_divergent_filter:
+                            pair_list = []
+                            offset = 0
+                            for b in range(pp.shape[0]):
+                                valid_p = pp[b][(pp[b, :, 0] >= 0) & (pp[b, :, 1] >= 0)]
+                                if valid_p.shape[0] > 0:
+                                    pair_list.append(valid_p + offset)
+                                offset += out["cis_z"].shape[1]
+                        else:
+                            pair_list, ndrop = filter_nonoverlap_divergent_pairs(pp, geom, cfg.cis_len)
+                            n_divergent_dropped += ndrop
                         if pair_list:
+                            z_flat = out["cis_z"].reshape(-1, out["cis_z"].shape[-1])
                             loss = loss + args.cis_nce_weight * info_nce_cohesion_loss(
-                                torch.cat(z_all, dim=0), torch.cat(pair_list, dim=0)
+                                z_flat, torch.cat(pair_list, dim=0)
                             )
                 else:
-                    out = model(dom, gm, clu, None, cis, geom)
+                    out = model(dom, gm, clu, pe, cis, geom)
                     bio_y = batch["bio_tags"].to(device).masked_fill(~gm, -100)
                     bin_y = batch["bgc_bin"].to(device)
                     cls_y = batch["bgc_cls"].to(device).masked_fill(~gm, -100)
                     wt = batch["sample_wt"].to(device) if "sample_wt" in batch else torch.ones_like(bin_y)
                     loss_bio = F.cross_entropy(out["bgc_bio_logits"].transpose(1, 2), bio_y, ignore_index=-100)
-                    raw_bin = F.binary_cross_entropy_with_logits(out["bgc_bin_logits"], bin_y, reduction="none")
+                    pw_t = torch.tensor(float(args.pos_weight), device=device, dtype=out["bgc_bin_logits"].dtype)
+                    raw_bin = F.binary_cross_entropy_with_logits(
+                        out["bgc_bin_logits"], bin_y, pos_weight=pw_t, reduction="none"
+                    )
                     gm_f = gm.to(raw_bin.dtype)
                     loss_bin = (raw_bin * wt * gm_f).sum() / (wt * gm_f).sum().clamp(min=1.0)
                     loss_cls = F.cross_entropy(out["bgc_cls_logits"].transpose(1, 2), cls_y, ignore_index=-100)
@@ -341,44 +493,59 @@ def run_training(args: argparse.Namespace) -> dict:
             n_steps += 1
         sched.step()
 
-        # Validation
+        # Validation (strictly decouple checkpoint selection from held-out val_npz in blind modes!)
         model.eval()
-        val_loss = 0.0
-        v_steps = 0
-        all_yt, all_ys = [], []
-        with torch.no_grad():
-            for batch in val_loader:
-                dom = batch["domain_ids"].to(device)
-                clu = batch["cluster_ids"].to(device)
-                gm = batch["gene_mask"].to(device)
-                geom = batch["geom"].to(device)
-                cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
-                if args.stage == "pretrain":
-                    m_dom, m_clu, mlm_y, _ = apply_mlm_mask(dom, clu, gm, cfg.use_cluster_id)
-                    out = model(m_dom, gm, m_clu, None, cis, geom)
-                    vl = F.cross_entropy(out["mlm_logits"].transpose(1, 2), mlm_y, ignore_index=-100)
-                else:
-                    out = model(dom, gm, clu, None, cis, geom)
-                    bio_y = batch["bio_tags"].to(device).masked_fill(~gm, -100)
-                    bin_y = batch["bgc_bin"].to(device)
-                    vl = F.cross_entropy(out["bgc_bio_logits"].transpose(1, 2), bio_y, ignore_index=-100)
-                    probs = torch.sigmoid(out["bgc_bin_logits"])
-                    all_yt.append(bin_y[gm].cpu().numpy())
-                    all_ys.append(probs[gm].cpu().numpy())
-                val_loss += float(vl.item())
-                v_steps += 1
-
         tr_mean = tr_loss / max(1, n_steps)
-        vl_mean = val_loss / max(1, v_steps)
-        auprc = compute_binary_auprc(np.concatenate(all_yt), np.concatenate(all_ys)) if all_yt else None
-        row = {"epoch": epoch, "train_loss": round(tr_mean, 6), "val_loss": round(vl_mean, 6), "val_auprc": round(auprc, 6) if auprc is not None else None}
-        history.append(row)
-        print(f"  ep {epoch:03d} | train={tr_mean:.4f} | val={vl_mean:.4f}" + (f" | auprc={auprc:.4f}" if auprc is not None else ""))
+        sel_auprc = None
+        if args.stage == "finetune" and selection_mode == "inner_val" and inner_val_loader is not None:
+            iv_loss, sel_auprc, _, _ = eval_loader_metrics(inner_val_loader)
+            vl_mean, diag_auprc, p_pos_med, p_neg_p99 = (iv_loss, None, None, None)
+            if args.log_diag_val:
+                vl_mean, diag_auprc, p_pos_med, p_neg_p99 = eval_loader_metrics(val_loader)
+            auprc_log = sel_auprc
+            row = {
+                "epoch": epoch, "train_loss": round(tr_mean, 6),
+                "inner_val_loss": round(iv_loss, 6),
+                "inner_val_auprc": round(sel_auprc, 6) if sel_auprc is not None else None,
+                "diag_heldout_auprc": round(diag_auprc, 6) if diag_auprc is not None else None,
+            }
+            history.append(row)
+            print(f"  ep {epoch:03d} | train={tr_mean:.4f} | inner_auprc={(sel_auprc or 0.0):.4f}" + (f" | diag_val={diag_auprc:.4f}" if diag_auprc is not None else ""))
+            improved = (sel_auprc if sel_auprc is not None and math.isfinite(sel_auprc) else -1.0) > best_metric
+            if improved:
+                best_metric = float(sel_auprc)
+                torch.save({"config": asdict(cfg), "model_state": model.state_dict(), "epoch": epoch, "metric": best_metric, "selection_mode": selection_mode}, best_ckpt)
+        elif args.stage == "finetune" and selection_mode == "fixed_last":
+            row = {"epoch": epoch, "train_loss": round(tr_mean, 6)}
+            if args.log_diag_val:
+                vl_mean, diag_auprc, p_pos_med, p_neg_p99 = eval_loader_metrics(val_loader)
+                row["val_loss"] = round(vl_mean, 6)
+                row["diag_heldout_auprc"] = round(diag_auprc, 6) if diag_auprc is not None else None
+                print(f"  ep {epoch:03d} | train={tr_mean:.4f} | val={vl_mean:.4f} | diag_val={(diag_auprc or 0.0):.4f}")
+            else:
+                print(f"  ep {epoch:03d} | train={tr_mean:.4f}")
+            history.append(row)
+        else:
+            vl_mean, auprc, p_pos_med, p_neg_p99 = eval_loader_metrics(val_loader)
+            row = {
+                "epoch": epoch, "train_loss": round(tr_mean, 6), "val_loss": round(vl_mean, 6),
+                "val_auprc": round(auprc, 6) if auprc is not None else None,
+                "p_pos_median": round(p_pos_med, 5) if p_pos_med is not None else None,
+                "p_neg_p99": round(p_neg_p99, 5) if p_neg_p99 is not None else None,
+            }
+            history.append(row)
+            print(f"  ep {epoch:03d} | train={tr_mean:.4f} | val={vl_mean:.4f}" + (f" | auprc={auprc:.4f}" if auprc is not None else ""))
+            improved = (vl_mean < best_metric) if args.stage == "pretrain" else ((auprc if auprc is not None and math.isfinite(auprc) else -1.0) > best_metric)
+            if improved:
+                best_metric = vl_mean if args.stage == "pretrain" else float(auprc)
+                torch.save({"config": asdict(cfg), "model_state": model.state_dict(), "epoch": epoch, "metric": best_metric, "selection_mode": selection_mode}, best_ckpt)
 
-        improved = (vl_mean < best_metric) if args.stage == "pretrain" else ((auprc if auprc is not None and math.isfinite(auprc) else -1.0) > best_metric)
-        if improved:
-            best_metric = vl_mean if args.stage == "pretrain" else float(auprc)
-            torch.save({"config": asdict(cfg), "model_state": model.state_dict(), "epoch": epoch, "metric": best_metric}, best_ckpt)
+    # Always persist last.pt; for blind fixed_last mode, mirror last.pt -> best.pt for downstream evaluators
+    torch.save({"config": asdict(cfg), "model_state": model.state_dict(), "epoch": args.epochs, "metric": best_metric, "selection_mode": selection_mode}, last_ckpt)
+    if args.stage == "finetune" and selection_mode == "fixed_last":
+        torch.save({"config": asdict(cfg), "model_state": model.state_dict(), "epoch": args.epochs, "metric": None, "selection_mode": "fixed_last"}, best_ckpt)
+    elif not best_ckpt.exists():
+        torch.save({"config": asdict(cfg), "model_state": model.state_dict(), "epoch": args.epochs, "metric": None, "selection_mode": "fallback_last"}, best_ckpt)
 
     is_smoke = bool(args.smoke or args.data_kind == "SYNTHETIC_SOFTWARE_SMOKE")
     result = {
@@ -389,17 +556,24 @@ def run_training(args: argparse.Namespace) -> dict:
         "seed": args.seed,
         "device": str(device),
         "n_params": count_parameters(model),
-        "best_metric_name": "val_mlm_loss" if args.stage == "pretrain" else "val_gene_auprc",
-        "best_metric": best_metric,
+        "best_metric_name": "val_mlm_loss" if args.stage == "pretrain" else ("inner_val_auprc" if selection_mode == "inner_val" else ("none_fixed_last" if selection_mode == "fixed_last" else "val_gene_auprc")),
+        "best_metric": None if (args.stage == "finetune" and selection_mode == "fixed_last") else best_metric,
+        "selection_mode": selection_mode if args.stage == "finetune" else "pretrain_val_loss",
+        "inner_train_n": n_inner_train,
+        "inner_val_n": n_inner_val,
+        "pos_weight": args.pos_weight,
+        "divergent_pairs_filtered": n_divergent_dropped,
         "elapsed_sec": round(time.time() - t0, 2),
         "train_npz_sha256": sha256_file(train_path),
         "val_npz_sha256": sha256_file(val_path),
         "best_ckpt": str(best_ckpt),
+        "last_ckpt": str(last_ckpt),
         "config": asdict(cfg),
         "history": history,
     }
     save_atomic_json(done_file, result)
-    print(f"[DONE] {done_file} | {result['status']} | params={result['n_params']:,} | best={best_metric:.4f}")
+    bm_s = f"{best_metric:.4f}" if (best_metric is not None and math.isfinite(best_metric)) else "NA"
+    print(f"[DONE] {done_file} | {result['status']} | params={result['n_params']:,} | best={bm_s} | div_dropped={n_divergent_dropped}")
     return result
 
 
@@ -426,8 +600,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cis-len", type=int, default=1024)
     p.add_argument("--cis-channels", type=int, default=64)
     p.add_argument("--cis-emb-dim", type=int, default=128)
+    p.add_argument("--cis-dilations", default="", help="Override comma-separated Cis-CNN dilations, e.g. 1,2,4,8,16,32,64")
     p.add_argument("--n-bgc-classes", type=int, default=13)
     p.add_argument("--cis-nce-weight", type=float, default=0.2)
+    p.add_argument("--mlm-mask-prob", type=float, default=0.15)
+    p.add_argument("--pos-weight", type=float, default=1.0)
+    p.add_argument("--use-prot-emb", action="store_true")
+    p.add_argument("--use-prot-emb-mlm", action="store_true")
+    p.add_argument("--prot-mlm-weight", type=float, default=1.0)
+    p.add_argument("--selection-mode", choices=["val_auprc", "inner_val", "fixed_last"], default="val_auprc")
+    p.add_argument("--inner-val-frac", type=float, default=0.20)
+    p.add_argument("--log-diag-val", action="store_true", help="Log held-out val_auprc in blind modes for diagnostics only (never selects ckpt)")
+    p.add_argument("--no-divergent-filter", action="store_true")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--freeze-cis", action="store_true")

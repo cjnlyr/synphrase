@@ -74,6 +74,10 @@ def main() -> None:
         ("strict_100", ["span_metrics", "strict_100_recovery"]),
         ("median_iou", ["span_metrics", "median_iou"]),
         ("len_ratio", ["span_metrics", "median_len_ratio_matched"]),
+        ("top05_recall", ["budgeted_top_0.5pct", "recall_at_top_0.5pct"]),
+        ("top05_iou", ["budgeted_top_0.5pct", "span_metrics", "median_iou"]),
+        ("oracle_f1", ["oracle_best_f1", "best_f1"]),
+        ("oracle_iou", ["oracle_best_f1", "span_metrics", "median_iou"]),
     ]
 
     summary: dict = {"presets": {}, "b1": {}, "deltas_macro": {}}
@@ -125,6 +129,10 @@ def main() -> None:
         ("phrase_cnn_effect", "B4_no_cis", "B3_no_cnn"),
         ("cis_cnn_effect", "B5_full", "B4_no_cis"),
         ("full_vs_pfam_only", "B5_full", "B2_pfam_only"),
+        ("v2_phrase_cnn_effect", "V2_phrase", "V2_pfam_base"),
+        ("v2_cis_cnn_effect", "V2_cis", "V2_pfam_base"),
+        ("v2_cis_over_phrase", "V2_full", "V2_phrase"),
+        ("v2_full_vs_base", "V2_full", "V2_pfam_base"),
     ]
     for cname, pa, pb in contrasts:
         if pa not in summary["presets"] or pb not in summary["presets"]:
@@ -147,20 +155,24 @@ def main() -> None:
             row[mname] = {"delta": round(ma - mb, 6), "folds_improved": f"{pos_folds}/{n_f}"}
         summary["deltas_macro"][cname] = row
 
-    # Exact 2x2 interaction delta if B5_cis_only also exists
-    if all(p_ in summary["presets"] for p_ in ("B3_no_cnn", "B4_no_cis", "B5_cis_only", "B5_full")):
-        inter = {}
-        for mname in ("all_auprc", "h3_auprc", "median_iou"):
-            v00 = summary["presets"]["B3_no_cnn"][mname]["macro_mean"]
-            v10 = summary["presets"]["B4_no_cis"][mname]["macro_mean"]
-            v01 = summary["presets"]["B5_cis_only"][mname]["macro_mean"]
-            v11 = summary["presets"]["B5_full"][mname]["macro_mean"]
-            if None not in (v00, v10, v01, v11):
-                inter[mname] = {
-                    "base_B3": v00, "phrase_B4": v10, "cis_B5c": v01, "both_B5": v11,
-                    "delta_interaction": round(v11 - v10 - v01 + v00, 6),
-                }
-        summary["factorial_2x2_interaction"] = inter
+    # Exact 2x2 interaction delta for v1 and/or v2 matrices
+    for tag, (p00, p10, p01, p11) in [
+        ("v1", ("B3_no_cnn", "B4_no_cis", "B5_cis_only", "B5_full")),
+        ("v2", ("V2_pfam_base", "V2_phrase", "V2_cis", "V2_full")),
+    ]:
+        if all(p_ in summary["presets"] for p_ in (p00, p10, p01, p11)):
+            inter = {}
+            for mname in ("all_auprc", "h3_auprc", "median_iou", "top05_recall", "oracle_f1"):
+                v00 = summary["presets"][p00][mname]["macro_mean"]
+                v10 = summary["presets"][p10][mname]["macro_mean"]
+                v01 = summary["presets"][p01][mname]["macro_mean"]
+                v11 = summary["presets"][p11][mname]["macro_mean"]
+                if None not in (v00, v10, v01, v11):
+                    inter[mname] = {
+                        "base": v00, "phrase": v10, "cis": v01, "both": v11,
+                        "delta_interaction": round(v11 - v10 - v01 + v00, 6),
+                    }
+            summary[f"factorial_2x2_interaction_{tag}"] = inter
 
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_json).write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -169,7 +181,7 @@ def main() -> None:
     lines = [
         "# SynPhrase Strict Order-LOOO Ablation Summary",
         "",
-        "| Model | All AUPRC | H3 Tandem AUPRC | H3 AUROC | Strict 100% | Median IoU | Len Ratio | Non-terpene AUPRC |",
+        "| Model | All AUPRC | H3 AUPRC | H3 AUROC | Top-0.5% Rec | Top-0.5% IoU | Oracle F1 | Non-terp AUPRC |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for bname, bv in summary["b1"].items():
@@ -179,7 +191,7 @@ def main() -> None:
         def fmt(k: str) -> str:
             v = pm[k]["macro_mean"]
             return f"{v:.4f}" if v is not None else "-"
-        lines.append(f"| {preset} | {fmt('all_auprc')} | {fmt('h3_auprc')} | {fmt('h3_auroc')} | {fmt('strict_100')} | {fmt('median_iou')} | {fmt('len_ratio')} | {fmt('nonterp_auprc')} |")
+        lines.append(f"| {preset} | {fmt('all_auprc')} | {fmt('h3_auprc')} | {fmt('h3_auroc')} | {fmt('top05_recall')} | {fmt('top05_iou')} | {fmt('oracle_f1')} | {fmt('nonterp_auprc')} |")
     if summary["deltas_macro"]:
         lines += ["", "## Key Incremental Contrasts (Macro-Mean Delta, Folds Improved)", ""]
         for cname, cd in summary["deltas_macro"].items():

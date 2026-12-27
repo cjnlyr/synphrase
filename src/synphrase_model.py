@@ -40,6 +40,7 @@ class SynPhraseConfig:
     cis_len: int = 1024
     cis_channels: int = 64
     cis_emb_dim: int = 128
+    cis_dilations: tuple[int, ...] = (1, 2, 4, 8)
     geom_dim: int = 7                  # [+, -, log1p(lgap), log1p(rgap), log1p(glen), tandem, valid_frac]
     n_bgc_classes: int = 13            # 0=non-BGC + 12 plant BGC classes (configurable)
     n_bio_tags: int = 3                # 0=O (outside), 1=B (start), 2=I (inside)
@@ -49,6 +50,7 @@ class SynPhraseConfig:
     use_geometry: bool = True
     use_transformer: bool = True
     use_cluster_id: bool = True
+    use_prot_emb_mlm: bool = False     # Bacformer-style continuous masked protein-emb prediction
 
 
 # ---------------------------------------------------------------------------
@@ -134,15 +136,20 @@ class CisRegulatoryCNN(nn.Module):
         so promoter position relative to 5' start is retained without fragile raw-coordinate overfitting.
     """
 
-    def __init__(self, channels: int = 64, emb_dim: int = 128, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        channels: int = 64,
+        emb_dim: int = 128,
+        dropout: float = 0.1,
+        dilations: tuple[int, ...] = (1, 2, 4, 8),
+    ) -> None:
         super().__init__()
         assert channels % 2 == 0, "channels must be even for RC motif pairs"
+        self.dilations = tuple(int(d) for d in dilations)
         self.motif = RCEquivariantMotifConv1d(n_motifs=channels // 2, kernel_size=11)
         self.blocks = nn.ModuleList([
-            GatedDilatedConvBlock(channels, kernel_size=5, dilation=1, dropout=dropout),
-            GatedDilatedConvBlock(channels, kernel_size=5, dilation=2, dropout=dropout),
-            GatedDilatedConvBlock(channels, kernel_size=5, dilation=4, dropout=dropout),
-            GatedDilatedConvBlock(channels, kernel_size=5, dilation=8, dropout=dropout),
+            GatedDilatedConvBlock(channels, kernel_size=5, dilation=d, dropout=dropout)
+            for d in self.dilations
         ])
         # Pooled features: global mean + global max + 3 bin means = 5 * channels
         self.proj = nn.Sequential(
@@ -327,7 +334,10 @@ class SynPhraseModel(nn.Module):
         # Morpheme channel (CNN #1)
         if cfg.use_cis_cnn:
             self.cis_cnn = CisRegulatoryCNN(
-                channels=cfg.cis_channels, emb_dim=cfg.cis_emb_dim, dropout=cfg.dropout
+                channels=cfg.cis_channels,
+                emb_dim=cfg.cis_emb_dim,
+                dropout=cfg.dropout,
+                dilations=tuple(cfg.cis_dilations),
             )
             # bias=False ensures completely masked (all-N) promoters contribute exact 0.0
             self.cis_to_word = nn.Linear(cfg.cis_emb_dim, d, bias=False)
@@ -363,6 +373,12 @@ class SynPhraseModel(nn.Module):
 
         # Task heads
         self.mlm_head = nn.Linear(d, cfg.vocab_cluster if cfg.use_cluster_id else cfg.vocab_domain)
+        if cfg.use_prot_emb_mlm and cfg.prot_emb_dim > 0:
+            self.prot_mlm_head = nn.Sequential(
+                nn.Linear(d, d),
+                nn.GELU(),
+                nn.Linear(d, cfg.prot_emb_dim),
+            )
         self.bgc_bio_head = nn.Linear(d, cfg.n_bio_tags)       # O / B / I exact boundary tags
         self.bgc_cls_head = nn.Linear(d, cfg.n_bgc_classes)    # product class logits per gene
         self.bgc_bin_head = nn.Linear(d, 1)                    # binary BGC score per gene
@@ -452,6 +468,8 @@ class SynPhraseModel(nn.Module):
             "bgc_cls_logits": self.bgc_cls_head(h),
             "bgc_bin_logits": self.bgc_bin_head(h).squeeze(-1),
         }
+        if hasattr(self, "prot_mlm_head"):
+            out["prot_mlm_pred"] = self.prot_mlm_head(h)
         if cis_z is not None:
             out["cis_z"] = cis_z
         return out

@@ -86,11 +86,15 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     ckpt = torch.load(args.ckpt, map_location=device)
-    cfg = SynPhraseConfig(**ckpt["config"])
+    cfg_dict = dict(ckpt["config"])
+    if "cis_dilations" in cfg_dict:
+        cfg_dict["cis_dilations"] = tuple(int(x) for x in cfg_dict["cis_dilations"])
+    cfg = SynPhraseConfig(**cfg_dict)
     model = SynPhraseModel(cfg).to(device).eval()
     model.load_state_dict(ckpt["model_state"])
 
     raw = dict(np.load(args.val_npz))
+    has_pe = ("prot_emb" in raw) and (cfg.prot_emb_dim > 0)
     results = {}
     for k in (0, 1, 2, 3):
         mod = inject_spacers(raw, k_spacers=k)
@@ -103,18 +107,22 @@ def main() -> None:
                 clu = torch.from_numpy(mod["cluster_ids"][s:e].astype(np.int64)).to(device)
                 gm = torch.from_numpy(mod["gene_mask"][s:e]).to(device)
                 geom = torch.from_numpy(mod["geom"][s:e]).to(device)
+                pe = torch.from_numpy(raw["prot_emb"][s:e].astype(np.float32)).to(device) if (has_pe and k == 0) else None
                 cis = idx_to_onehot4(torch.from_numpy(mod["cis_dna_idx"][s:e].astype(np.int64)).to(device)) if ("cis_dna_idx" in mod and cfg.use_cis_cnn) else None
-                out = model(dom, gm, clu, None, cis, geom)
+                out = model(dom, gm, clu, pe, cis, geom)
                 probs_list.append(torch.sigmoid(out["bgc_bin_logits"]).cpu().numpy())
         probs = np.concatenate(probs_list, axis=0)
         gm_b = mod["gene_mask"]
         y_b = mod["bgc_bin"]
-        auprc = float(average_precision_score(y_b[gm_b], probs[gm_b])) if y_b[gm_b].sum() > 0 else None
-        # Recall of TRUE BGC genes (ignoring inserted spacer 0s)
+        p_valid = probs[gm_b]
+        auprc = float(average_precision_score(y_b[gm_b], p_valid)) if y_b[gm_b].sum() > 0 else None
+        # Recall of TRUE BGC genes (ignoring inserted spacer 0s) at fixed 0.5 AND Top-0.5% budget
         pos_mask = (y_b == 1) & gm_b
         pos_recall = float((probs[pos_mask] >= args.threshold).mean()) if pos_mask.any() else None
+        top_thr = float(np.quantile(p_valid, 0.995)) if len(p_valid) else 1.0
+        pos_recall_top = float((probs[pos_mask] >= top_thr).mean()) if pos_mask.any() else None
         # Mean IoU across windows containing >=2 positive genes (hull of true cluster vs best pred span)
-        ious = []
+        ious, ious_top = [], []
         for i in range(N):
             lv = int(gm_b[i].sum())
             ps_true = np.where(y_b[i, :lv] == 1)[0]
@@ -123,10 +131,15 @@ def main() -> None:
             ts = (int(ps_true[0]), int(ps_true[-1]))
             preds = _extract_spans(probs[i, :lv] >= args.threshold, min_len=2)
             ious.append(max((_span_iou(ts, pr) for pr in preds), default=0.0))
+            preds_top = _extract_spans(probs[i, :lv] >= top_thr, min_len=2)
+            ious_top.append(max((_span_iou(ts, pr) for pr in preds_top), default=0.0))
         results[f"k_spacers_{k}"] = {
             "gene_auprc": round(auprc, 6) if auprc is not None else None,
             "true_gene_recall": round(pos_recall, 4) if pos_recall is not None else None,
             "median_hull_iou": round(float(np.median(ious)), 4) if ious else None,
+            "top_0.5pct_thr": round(top_thr, 5),
+            "true_gene_recall_top_0.5pct": round(pos_recall_top, 4) if pos_recall_top is not None else None,
+            "median_hull_iou_top_0.5pct": round(float(np.median(ious_top)), 4) if ious_top else None,
         }
     out = {"ckpt": args.ckpt, "val_npz": args.val_npz, "h4_spacer_stress": results}
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

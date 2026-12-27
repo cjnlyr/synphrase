@@ -596,7 +596,7 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
     cls_names = ["non_bgc", "terpene", "PKS", "saccharide", "other"]
     cls_to_id = {c: i for i, c in enumerate(cls_names)}
 
-    pre_dom, pre_clu, pre_gm, pre_geom, pre_dna, pre_pairs = [], [], [], [], [], []
+    pre_dom, pre_clu, pre_gm, pre_geom, pre_dna, pre_pairs, pre_chrom = [], [], [], [], [], [], []
     ft_records = []
 
     for tsv in sorted(sent_dir.glob("*.genes.tsv")):
@@ -668,7 +668,19 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                 for k in range(cur_len - 1):
                     if p_idx >= 8:
                         break
-                    if c_arr[k] != c_arr[k + 1] and geom[k, 6] > 0.5 and geom[k + 1, 6] > 0.5 and (k % 5 == 0):
+                    # Exclude same-cluster tandem paralogs AND divergent (-/+) overlapping 5' cis windows
+                    is_div_overlap = (
+                        geom[k, 1] > 0.5
+                        and geom[k + 1, 0] > 0.5
+                        and np.expm1(float(geom[k, 3])) < 2.0 * float(W)
+                    )
+                    if (
+                        c_arr[k] != c_arr[k + 1]
+                        and not is_div_overlap
+                        and geom[k, 6] > 0.5
+                        and geom[k + 1, 6] > 0.5
+                        and (k % 5 == 0)
+                    ):
                         pairs[p_idx] = [k, k + 1]
                         p_idx += 1
 
@@ -680,6 +692,7 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                     if not args.no_cis_dna:
                         pre_dna.append(dna_arr)
                     pre_pairs.append(pairs)
+                    pre_chrom.append(f"{sp}||{seqid}")
 
                 has_pos = bool(pos_bin[ws:we].sum() > 0)
                 run, max_run = 1, 1
@@ -701,12 +714,25 @@ def cmd_build_shards(args: argparse.Namespace) -> None:
                         "cls": np.pad(pos_cls[ws:we], (0, L - cur_len)),
                     })
 
-    # Pretraining 90/10 split
+    # Pretraining 90/10 split (default: chromosome-grouped to prevent 50%-overlap window leakage!)
     rng = np.random.default_rng(20261227)
-    idx_all = np.arange(len(pre_dom))
-    rng.shuffle(idx_all)
-    n_val = max(1, len(pre_dom) // 10)
-    val_idx, tr_idx = idx_all[:n_val], idx_all[n_val:]
+    if args.pretrain_split == "chrom":
+        uniq_chroms = sorted(set(pre_chrom))
+        rng.shuffle(uniq_chroms)
+        n_val_chr = max(1, len(uniq_chroms) // 10)
+        val_chr_set = set(uniq_chroms[:n_val_chr])
+        val_idx = np.array([i for i, ch in enumerate(pre_chrom) if ch in val_chr_set], dtype=np.int64)
+        tr_idx = np.array([i for i, ch in enumerate(pre_chrom) if ch not in val_chr_set], dtype=np.int64)
+        if len(tr_idx) == 0 or len(val_idx) == 0:
+            idx_all = np.arange(len(pre_dom))
+            rng.shuffle(idx_all)
+            n_val = max(1, len(pre_dom) // 10)
+            val_idx, tr_idx = idx_all[:n_val], idx_all[n_val:]
+    else:
+        idx_all = np.arange(len(pre_dom))
+        rng.shuffle(idx_all)
+        n_val = max(1, len(pre_dom) // 10)
+        val_idx, tr_idx = idx_all[:n_val], idx_all[n_val:]
 
     def save_pre(name: str, idxs: np.ndarray) -> None:
         payload = {
@@ -915,6 +941,7 @@ def main() -> None:
     p_bs.add_argument("--window-bp", type=int, default=1024)
     p_bs.add_argument("--max-domains", type=int, default=8)
     p_bs.add_argument("--max-pretrain-windows", type=int, default=0)
+    p_bs.add_argument("--pretrain-split", choices=["chrom", "random"], default="chrom")
     p_bs.add_argument("--no-cis-dna", action="store_true")
 
     p_bm = sub.add_parser("build-microbial-shards")

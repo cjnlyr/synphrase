@@ -11,7 +11,7 @@ from typing import List, Tuple
 
 import numpy as np
 import torch
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, brier_score_loss, precision_recall_curve, roc_auc_score
 from torch.utils.data import DataLoader
 
 from synphrase_model import SynPhraseConfig, SynPhraseModel
@@ -55,7 +55,10 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     ckpt = torch.load(args.ckpt, map_location=device)
-    cfg = SynPhraseConfig(**ckpt["config"])
+    cfg_dict = dict(ckpt["config"])
+    if "cis_dilations" in cfg_dict:
+        cfg_dict["cis_dilations"] = tuple(int(x) for x in cfg_dict["cis_dilations"])
+    cfg = SynPhraseConfig(**cfg_dict)
     model = SynPhraseModel(cfg).to(device).eval()
     model.load_state_dict(ckpt["model_state"])
 
@@ -72,8 +75,9 @@ def main() -> None:
             clu = batch["cluster_ids"].to(device)
             gm = batch["gene_mask"].to(device)
             geom = batch["geom"].to(device)
+            pe = batch["prot_emb"].to(device) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
             cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
-            out = model(dom, gm, clu, None, cis, geom)
+            out = model(dom, gm, clu, pe, cis, geom)
             pr = torch.sigmoid(out["bgc_bin_logits"]).cpu().numpy()
             probs_all.append(pr)
             y_all.append(batch["bgc_bin"].numpy().astype(np.int64))
@@ -106,31 +110,69 @@ def main() -> None:
             "auroc": round(float(roc_auc_score(ym, pm)), 6),
         }
 
-    # Span-level recovery & compactness metrics (compare directly vs PlantBGC / plantiSMASH)
-    ious, len_ratios, exact_100 = [], [], []
-    for i in range(probs.shape[0]):
-        L_v = int(gm_2d[i].sum())
-        true_spans = _extract_spans(yt_2d[i, :L_v], min_len=2)
-        if not true_spans:
-            continue
-        pred_spans = _extract_spans(probs[i, :L_v] >= args.threshold, min_len=2)
-        for ts in true_spans:
-            t_len = ts[1] - ts[0] + 1
-            best_iou = 0.0
-            best_cov = 0.0
-            best_ratio = 0.0
-            for ps in pred_spans:
-                iou = _span_iou(ts, ps)
-                inter = max(0, min(ts[1], ps[1]) - max(ts[0], ps[0]) + 1)
-                cov = inter / float(t_len)
-                if iou > best_iou:
-                    best_iou = iou
-                    best_cov = cov
-                    best_ratio = (ps[1] - ps[0] + 1) / float(t_len)
-            ious.append(best_iou)
-            exact_100.append(1.0 if best_cov >= 1.0 else 0.0)
-            if best_ratio > 0:
-                len_ratios.append(best_ratio)
+    def _compute_span_metrics(thr: float) -> dict:
+        ious, len_ratios, exact_100 = [], [], []
+        for i in range(probs.shape[0]):
+            L_v = int(gm_2d[i].sum())
+            true_spans = _extract_spans(yt_2d[i, :L_v], min_len=2)
+            if not true_spans:
+                continue
+            pred_spans = _extract_spans(probs[i, :L_v] >= thr, min_len=2)
+            for ts in true_spans:
+                t_len = ts[1] - ts[0] + 1
+                best_iou, best_cov, best_ratio = 0.0, 0.0, 0.0
+                for ps in pred_spans:
+                    iou = _span_iou(ts, ps)
+                    inter = max(0, min(ts[1], ps[1]) - max(ts[0], ps[0]) + 1)
+                    cov = inter / float(t_len)
+                    if iou > best_iou:
+                        best_iou, best_cov = iou, cov
+                        best_ratio = (ps[1] - ps[0] + 1) / float(t_len)
+                ious.append(best_iou)
+                exact_100.append(1.0 if best_cov >= 1.0 else 0.0)
+                if best_ratio > 0:
+                    len_ratios.append(best_ratio)
+        return {
+            "n_true_spans": len(ious),
+            "strict_100_recovery": round(float(np.mean(exact_100)), 4) if exact_100 else None,
+            "median_iou": round(float(np.median(ious)), 4) if ious else None,
+            "median_len_ratio_matched": round(float(np.median(len_ratios)), 4) if len_ratios else None,
+        }
+
+    # Calibration diagnostics & leak-free budgeted Top-0.5% genes metrics
+    calib = {
+        "brier_score": round(float(brier_score_loss(y_flat, p_flat)), 6) if len(y_flat) else None,
+        "pos_prob_median": round(float(np.median(p_flat[y_flat == 1])), 5) if (y_flat == 1).any() else None,
+        "neg_prob_p99": round(float(np.quantile(p_flat[y_flat == 0], 0.99)), 5) if (y_flat == 0).any() else None,
+        "neg_prob_p999": round(float(np.quantile(p_flat[y_flat == 0], 0.999)), 5) if (y_flat == 0).any() else None,
+    }
+    top_thr = float(np.quantile(p_flat, 0.995)) if len(p_flat) else 1.0
+    pred_top = (p_flat >= top_thr)
+    tp_top = int(((y_flat == 1) & pred_top).sum())
+    n_pred_top = max(1, int(pred_top.sum()))
+    n_pos_all = int((y_flat == 1).sum())
+    budgeted = {
+        "top_0.5pct_thr": round(top_thr, 5),
+        "recall_at_top_0.5pct": round(tp_top / n_pos_all, 4) if n_pos_all else None,
+        "precision_at_top_0.5pct": round(tp_top / n_pred_top, 4),
+        "span_metrics": _compute_span_metrics(top_thr),
+    }
+
+    # Oracle best-F1 (EXPLICIT UPPER BOUND ONLY — never used for model selection!)
+    oracle = None
+    if n_pos_all > 0:
+        prec, rec, thrs = precision_recall_curve(y_flat, p_flat)
+        f1s = 2.0 * prec[:-1] * rec[:-1] / np.maximum(prec[:-1] + rec[:-1], 1e-12)
+        bi = int(np.argmax(f1s))
+        bt = float(thrs[bi])
+        oracle = {
+            "note": "ORACLE_UPPER_BOUND_NOT_FOR_SELECTION",
+            "best_thr": round(bt, 5),
+            "best_f1": round(float(f1s[bi]), 4),
+            "precision": round(float(prec[bi]), 4),
+            "recall": round(float(rec[bi]), 4),
+            "span_metrics": _compute_span_metrics(bt),
+        }
 
     # Terpene (cls==1) vs Non-terpene (cls>1) gene-level recall against ALL negatives
     neg_mask = (y_flat == 0)
@@ -139,6 +181,8 @@ def main() -> None:
 
     res = {
         "ckpt": args.ckpt,
+        "selection_mode": ckpt.get("selection_mode", "unknown"),
+        "ckpt_epoch": int(ckpt.get("epoch", -1)),
         "val_npz": args.val_npz,
         "threshold": args.threshold,
         "metrics": {
@@ -148,12 +192,10 @@ def main() -> None:
             "terpene_vs_neg": metric_pack(terp_mask),
             "non_terpene_vs_neg": metric_pack(non_terp_mask),
         },
-        "span_metrics": {
-            "n_true_spans": len(ious),
-            "strict_100_recovery": round(float(np.mean(exact_100)), 4) if exact_100 else None,
-            "median_iou": round(float(np.median(ious)), 4) if ious else None,
-            "median_len_ratio_matched": round(float(np.median(len_ratios)), 4) if len_ratios else None,
-        },
+        "span_metrics": _compute_span_metrics(args.threshold),
+        "calibration": calib,
+        "budgeted_top_0.5pct": budgeted,
+        "oracle_best_f1": oracle,
     }
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
