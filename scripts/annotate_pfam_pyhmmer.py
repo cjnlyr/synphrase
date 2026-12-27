@@ -77,8 +77,15 @@ def main() -> None:
     with open(tmp_out, "w", encoding="utf-8") as fout, pyhmmer.plan7.HMMFile(str(hmm_src)) as hf:
         for hits in pyhmmer.hmmer.hmmsearch(hf, seqs, cpus=args.cpus, bit_cutoffs="gathering"):
             n_models += 1
-            q_name = hits.query_name.decode() if isinstance(hits.query_name, bytes) else str(hits.query_name)
-            q_acc_raw = hits.query_accession or q_name
+            # pyhmmer >= 0.11 uses hits.query.name / hits.query.accession; older versions used hits.query_name
+            q_obj = getattr(hits, "query", None)
+            q_name_raw = getattr(q_obj, "name", None) if q_obj is not None else getattr(hits, "query_name", None)
+            q_acc_raw = getattr(q_obj, "accession", None) if q_obj is not None else getattr(hits, "query_accession", None)
+            if q_name_raw is None:
+                q_name_raw = f"MODEL_{n_models}"
+            q_name = q_name_raw.decode() if isinstance(q_name_raw, bytes) else str(q_name_raw)
+            if not q_acc_raw:
+                q_acc_raw = q_name
             q_acc = (q_acc_raw.decode() if isinstance(q_acc_raw, bytes) else str(q_acc_raw)).split(".")[0]
             for hit in hits:
                 if not hit.included:
@@ -90,7 +97,10 @@ def main() -> None:
                     # Standard 13+ column domtblout subset: [0]=target [4]=query_acc [12]=i_evalue
                     fout.write(f"{mem}\t-\t0\t{q_name}\t{q_acc}\t0\t{hit.evalue:.3e}\t{hit.score:.1f}\t0\t1\t1\t0\t{best_ie:.3e}\n")
                     n_hits += 1
-            if n_models % 2500 == 0:
+            if n_models % 250 == 0 and n_models <= 1000:
+                el = time.time() - t_scan
+                print(f"  [PFAM] {n_models:,} HMMs scanned | {n_hits:,} hits | {el:.1f}s ({n_models/max(el,1e-6):.1f} HMM/s)", flush=True)
+            elif n_models % 2500 == 0:
                 el = time.time() - t_scan
                 print(f"  [PFAM] {n_models:,} HMMs scanned | {n_hits:,} hits | {el:.1f}s ({n_models/max(el,1e-6):.1f} HMM/s)", flush=True)
 
