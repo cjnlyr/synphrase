@@ -115,7 +115,8 @@ class GeneSentenceNPZDataset(Dataset):
         if self.prot_emb is not None:
             item["prot_emb"] = torch.from_numpy(self.prot_emb[idx])
         if self.cis_dna_idx is not None:
-            item["cis_dna_idx"] = torch.from_numpy(self.cis_dna_idx[idx].astype(np.int64))
+            # Keep compact uint8 (1B/base vs 8B int64 => 8x less RAM & PCIe bandwidth)
+            item["cis_dna_idx"] = torch.from_numpy(self.cis_dna_idx[idx])
         if self.bio_tags is not None:
             item["bio_tags"] = torch.from_numpy(self.bio_tags[idx].astype(np.int64))
         if self.bgc_bin is not None:
@@ -130,9 +131,10 @@ class GeneSentenceNPZDataset(Dataset):
 
 
 def idx_to_onehot4(dna_idx: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Convert [B, L, W] uint8 (0=A,1=C,2=G,3=T,4=N) -> [B, L, 4, W] with all-zero for N."""
-    valid = dna_idx < 4
-    safe = dna_idx.clamp(max=3)
+    """Convert [B, L, W] uint8/int (0=A,1=C,2=G,3=T,4=N) -> [B, L, 4, W] with all-zero for N."""
+    idx_l = dna_idx.to(torch.long) if dna_idx.dtype != torch.long else dna_idx
+    valid = idx_l < 4
+    safe = idx_l.clamp(max=3)
     oh = F.one_hot(safe, num_classes=4).to(dtype)  # [B, L, W, 4]
     oh = oh * valid.unsqueeze(-1).to(dtype)
     return oh.permute(0, 1, 3, 2).contiguous()  # [B, L, 4, W]
@@ -231,38 +233,29 @@ def make_synthetic_smoke_npz(path: Path, n: int = 32, L: int = 24, M: int = 4, W
 def filter_nonoverlap_divergent_pairs(
     pos_pairs: torch.Tensor, geom: torch.Tensor, cis_len: int
 ) -> tuple[list[torch.Tensor], int]:
-    """Filter out adjacent divergent (- / +) pairs whose 5' cis windows physically overlap.
+    """Fully vectorized filter dropping adjacent divergent (-/+) overlapping 5' cis pairs.
 
-    Prevents RCEquivariantMotifConv1d + InfoNCE from cheating via reverse-complement sequence
-    duplication across shared bidirectional promoters.
+    Zero Python loops / zero .item() CUDA sync stalls during batching.
     geom channels: [is_plus, is_minus, log1p(left_gap), log1p(right_gap), log1p(cds), tandem, valid_frac]
     """
-    filtered: list[torch.Tensor] = []
-    n_dropped = 0
-    offset = 0
     B, L, _ = geom.shape
-    min_safe_gap = 2.0 * float(cis_len)
-    for b in range(B):
-        valid_p = pos_pairs[b][(pos_pairs[b, :, 0] >= 0) & (pos_pairs[b, :, 1] >= 0)]
-        keep = []
-        for idx_p in range(valid_p.shape[0]):
-            a = int(valid_p[idx_p, 0].item())
-            c = int(valid_p[idx_p, 1].item())
-            if a == c or a >= L or c >= L:
-                continue
-            lo, hi = (a, c) if a < c else (c, a)
-            if hi - lo == 1:
-                lo_minus = bool(geom[b, lo, 1].item() > 0.5)
-                hi_plus = bool(geom[b, hi, 0].item() > 0.5)
-                right_gap = math.expm1(float(geom[b, lo, 3].item()))
-                if lo_minus and hi_plus and right_gap < min_safe_gap:
-                    n_dropped += 1
-                    continue
-            keep.append([a + offset, c + offset])
-        if keep:
-            filtered.append(torch.tensor(keep, device=pos_pairs.device, dtype=torch.long))
-        offset += L
-    return filtered, n_dropped
+    a = pos_pairs[:, :, 0]
+    c = pos_pairs[:, :, 1]
+    valid = (a >= 0) & (c >= 0) & (a < L) & (c < L) & (a != c)
+    lo = torch.minimum(a, c).clamp(min=0, max=max(0, L - 1))
+    hi = torch.maximum(a, c).clamp(min=0, max=max(0, L - 1))
+    b_idx = torch.arange(B, device=geom.device).unsqueeze(1).expand_as(lo)
+    lo_minus = geom[b_idx, lo, 1] > 0.5
+    hi_plus = geom[b_idx, hi, 0] > 0.5
+    right_gap = torch.expm1(geom[b_idx, lo, 3].float())
+    is_div_overlap = valid & ((hi - lo) == 1) & lo_minus & hi_plus & (right_gap < (2.0 * float(cis_len)))
+    keep = valid & (~is_div_overlap)
+    n_dropped = int(is_div_overlap.sum().item())
+    if not bool(keep.any()):
+        return [], n_dropped
+    offsets = (torch.arange(B, device=geom.device, dtype=torch.long) * L).unsqueeze(1)
+    pairs_flat = torch.stack([a[keep].long() + offsets.expand_as(a)[keep], c[keep].long() + offsets.expand_as(c)[keep]], dim=-1)
+    return [pairs_flat], n_dropped
 
 
 def split_stratified_inner_val(ds: GeneSentenceNPZDataset, val_frac: float, seed: int) -> tuple[list[int], list[int]]:
@@ -322,22 +315,23 @@ def run_training(args: argparse.Namespace) -> dict:
     selection_mode = args.selection_mode
     inner_val_loader = None
     n_inner_train, n_inner_val = len(train_ds), 0
+    dl_kw = dict(num_workers=2 if (device.type == "cuda" and os.name != "nt") else 0, pin_memory=(device.type == "cuda"))
     if args.stage == "finetune" and selection_mode == "inner_val":
         tr_ids, iv_ids = split_stratified_inner_val(train_ds, args.inner_val_frac, args.seed)
         if iv_ids:
             train_sub = torch.utils.data.Subset(train_ds, tr_ids)
             iv_sub = torch.utils.data.Subset(train_ds, iv_ids)
-            train_loader = DataLoader(train_sub, batch_size=args.batch_size, shuffle=True, drop_last=False)
-            inner_val_loader = DataLoader(iv_sub, batch_size=args.batch_size, shuffle=False, drop_last=False)
+            train_loader = DataLoader(train_sub, batch_size=args.batch_size, shuffle=True, drop_last=False, **dl_kw)
+            inner_val_loader = DataLoader(iv_sub, batch_size=args.batch_size, shuffle=False, drop_last=False, **dl_kw)
             n_inner_train, n_inner_val = len(tr_ids), len(iv_ids)
             print(f"[BLIND_SPLIT] selection=inner_val | inner_train={n_inner_train} inner_val={n_inner_val} (held-out val_npz 100% blind)")
         else:
             print("[BLIND_SPLIT] Too few positive windows for inner_val; falling back to fixed_last (val_npz stays 100% blind)")
             selection_mode = "fixed_last"
-            train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
+            train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False, **dl_kw)
     else:
-        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, drop_last=False)
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False, **dl_kw)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, drop_last=False, **dl_kw)
 
     preset_kw = dict(ABLATION_PRESETS[args.preset])
     if args.cis_dilations:
@@ -389,14 +383,15 @@ def run_training(args: argparse.Namespace) -> dict:
     def eval_loader_metrics(loader_obj: DataLoader) -> tuple[float, Optional[float], Optional[float], Optional[float]]:
         vl_sum, steps_e = 0.0, 0
         yt_l, ys_l = [], []
-        with torch.no_grad():
+        cis_dt = torch.float16 if use_amp else torch.float32
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
             for batch in loader_obj:
-                dom = batch["domain_ids"].to(device)
-                clu = batch["cluster_ids"].to(device)
-                gm = batch["gene_mask"].to(device)
-                geom = batch["geom"].to(device)
-                pe = batch["prot_emb"].to(device) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
-                cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
+                dom = batch["domain_ids"].to(device, non_blocking=True)
+                clu = batch["cluster_ids"].to(device, non_blocking=True)
+                gm = batch["gene_mask"].to(device, non_blocking=True)
+                geom = batch["geom"].to(device, non_blocking=True)
+                pe = batch["prot_emb"].to(device, non_blocking=True) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
+                cis = idx_to_onehot4(batch["cis_dna_idx"].to(device, non_blocking=True), dtype=cis_dt) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
                 if args.stage == "pretrain":
                     m_dom, m_clu, mlm_y, chosen = apply_mlm_mask(dom, clu, gm, cfg.use_cluster_id, mask_prob=args.mlm_mask_prob)
                     m_pe = pe.masked_fill(chosen.unsqueeze(-1), 0.0) if pe is not None else None
@@ -410,7 +405,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     bio_y = batch["bio_tags"].to(device).masked_fill(~gm, -100)
                     bin_y = batch["bgc_bin"].to(device)
                     vl = F.cross_entropy(out["bgc_bio_logits"].transpose(1, 2), bio_y, ignore_index=-100)
-                    probs = torch.sigmoid(out["bgc_bin_logits"])
+                    probs = torch.sigmoid(out["bgc_bin_logits"].float())
                     yt_l.append(bin_y[gm].cpu().numpy())
                     ys_l.append(probs[gm].cpu().numpy())
                 vl_sum += float(vl.item())
@@ -430,13 +425,14 @@ def run_training(args: argparse.Namespace) -> dict:
         model.train()
         tr_loss = 0.0
         n_steps = 0
+        cis_dt = torch.float16 if use_amp else torch.float32
         for batch in train_loader:
-            dom = batch["domain_ids"].to(device)
-            clu = batch["cluster_ids"].to(device)
-            gm = batch["gene_mask"].to(device)
-            geom = batch["geom"].to(device)
-            pe = batch["prot_emb"].to(device) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
-            cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
+            dom = batch["domain_ids"].to(device, non_blocking=True)
+            clu = batch["cluster_ids"].to(device, non_blocking=True)
+            gm = batch["gene_mask"].to(device, non_blocking=True)
+            geom = batch["geom"].to(device, non_blocking=True)
+            pe = batch["prot_emb"].to(device, non_blocking=True) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
+            cis = idx_to_onehot4(batch["cis_dna_idx"].to(device, non_blocking=True), dtype=cis_dt) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp):

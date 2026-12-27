@@ -76,9 +76,11 @@ def main() -> None:
             gm = batch["gene_mask"].to(device)
             geom = batch["geom"].to(device)
             pe = batch["prot_emb"].to(device) if ("prot_emb" in batch and cfg.prot_emb_dim > 0) else None
-            cis = idx_to_onehot4(batch["cis_dna_idx"].to(device)) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
-            out = model(dom, gm, clu, pe, cis, geom)
-            pr = torch.sigmoid(out["bgc_bin_logits"]).cpu().numpy()
+            cis_dt = torch.float16 if device.type == "cuda" else torch.float32
+            cis = idx_to_onehot4(batch["cis_dna_idx"].to(device), dtype=cis_dt) if ("cis_dna_idx" in batch and cfg.use_cis_cnn) else None
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                out = model(dom, gm, clu, pe, cis, geom)
+            pr = torch.sigmoid(out["bgc_bin_logits"].float()).cpu().numpy()
             probs_all.append(pr)
             y_all.append(batch["bgc_bin"].numpy().astype(np.int64))
             cls_all.append(batch["bgc_cls"].numpy().astype(np.int64))

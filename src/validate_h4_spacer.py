@@ -108,9 +108,11 @@ def main() -> None:
                 gm = torch.from_numpy(mod["gene_mask"][s:e]).to(device)
                 geom = torch.from_numpy(mod["geom"][s:e]).to(device)
                 pe = torch.from_numpy(raw["prot_emb"][s:e].astype(np.float32)).to(device) if (has_pe and k == 0) else None
-                cis = idx_to_onehot4(torch.from_numpy(mod["cis_dna_idx"][s:e].astype(np.int64)).to(device)) if ("cis_dna_idx" in mod and cfg.use_cis_cnn) else None
-                out = model(dom, gm, clu, pe, cis, geom)
-                probs_list.append(torch.sigmoid(out["bgc_bin_logits"]).cpu().numpy())
+                cis_dt = torch.float16 if device.type == "cuda" else torch.float32
+                cis = idx_to_onehot4(torch.from_numpy(mod["cis_dna_idx"][s:e]).to(device), dtype=cis_dt) if ("cis_dna_idx" in mod and cfg.use_cis_cnn) else None
+                with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                    out = model(dom, gm, clu, pe, cis, geom)
+                probs_list.append(torch.sigmoid(out["bgc_bin_logits"].float()).cpu().numpy())
         probs = np.concatenate(probs_list, axis=0)
         gm_b = mod["gene_mask"]
         y_b = mod["bgc_bin"]
