@@ -399,13 +399,17 @@ class SynPhraseModel(nn.Module):
         B, L, C, W = cis_dna.shape
         flat = cis_dna.reshape(B * L, C, W)
         flat_m = gene_mask.reshape(B * L)
-        out = torch.zeros((B * L, self.cfg.cis_emb_dim), device=cis_dna.device, dtype=cis_dna.dtype)
         if bool(flat_m.any()):
-            out[flat_m] = self.cis_cnn(flat[flat_m])
+            cis_out = self.cis_cnn(flat[flat_m])
+            out = torch.zeros((B * L, self.cfg.cis_emb_dim), device=cis_dna.device, dtype=cis_out.dtype)
+            out[flat_m] = cis_out
+        else:
+            out = torch.zeros((B * L, self.cfg.cis_emb_dim), device=cis_dna.device, dtype=cis_dna.dtype)
         cis_emb = out.view(B, L, self.cfg.cis_emb_dim)
         has_any = (cis_dna.abs().sum(dim=(2, 3), keepdim=False) > 0) & gene_mask
-        cis_z = F.normalize(self.cis_cohesion_head(cis_emb), dim=-1) * has_any.unsqueeze(-1).to(cis_dna.dtype)
-        return self.cis_to_word(cis_emb) * has_any.unsqueeze(-1).to(cis_dna.dtype), cis_z
+        cis_word = self.cis_to_word(cis_emb)
+        cis_z = F.normalize(self.cis_cohesion_head(cis_emb).float(), dim=-1) * has_any.unsqueeze(-1).float()
+        return cis_word * has_any.unsqueeze(-1).to(cis_word.dtype), cis_z
 
     def forward(
         self,
