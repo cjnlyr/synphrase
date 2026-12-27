@@ -110,6 +110,7 @@ def download_resumable(url: str, dest: Path, expected_md5: Optional[str] = None)
     sha = hashlib.sha256()
     nbytes = 0
     with urllib.request.urlopen(req, timeout=180) as r, open(tmp, "wb") as f:
+        expected_cl = r.headers.get("Content-Length")
         while True:
             chunk = r.read(1 << 20)
             if not chunk:
@@ -118,10 +119,18 @@ def download_resumable(url: str, dest: Path, expected_md5: Optional[str] = None)
             md5.update(chunk)
             sha.update(chunk)
             nbytes += len(chunk)
+    if expected_cl and nbytes != int(expected_cl):
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"Truncated download for {url}: got {nbytes}, expected Content-Length={expected_cl}")
     got_md5 = md5.hexdigest()
     if expected_md5 and got_md5 != expected_md5:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"MD5 mismatch for {url}: got {got_md5}, expected {expected_md5}")
+    if dest.suffix == ".gz":
+        import gzip as _gz
+        with _gz.open(tmp, "rb") as gz_check:
+            while gz_check.read(1 << 22):
+                pass
     os.replace(tmp, dest)
     print(f"  [OK] {dest.name} ({nbytes:,} B | md5={got_md5})")
     return {"file": str(dest), "bytes": nbytes, "md5": got_md5, "sha256": sha.hexdigest(), "status": "downloaded"}

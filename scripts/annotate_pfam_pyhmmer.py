@@ -35,13 +35,15 @@ def main() -> None:
     if pfam_path.suffix == ".gz":
         raw_hmm = pfam_path.with_suffix("")
         if not raw_hmm.exists() or raw_hmm.stat().st_size == 0:
+            raw_tmp = raw_hmm.with_suffix(".hmm.tmp")
             print(f"[PFAM] Decompressing {pfam_path.name} -> {raw_hmm.name}", flush=True)
-            with gzip.open(pfam_path, "rb") as fin, open(raw_hmm, "wb") as fout:
+            with gzip.open(pfam_path, "rb") as fin, open(raw_tmp, "wb") as fout:
                 while True:
                     chunk = fin.read(1 << 22)
                     if not chunk:
                         break
                     fout.write(chunk)
+            os.replace(raw_tmp, raw_hmm)
         hmm_src = raw_hmm
     else:
         hmm_src = pfam_path
